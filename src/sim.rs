@@ -777,7 +777,7 @@ impl SynthChannel {
         Self {
             antialiasing: ButterworthLP::new(3800.0, sample_rate),
             jitter: JitterFilter::new(10000.0, sample_rate, 0.10),
-            dc_filter: LowPassFilter::new(10.0, sample_rate),
+            dc_filter: LowPassFilter::new(130.0, sample_rate),
             air_noise_lp: ButterworthLP::new(2400.0, sample_rate),
             convolution: ConvolutionFilter::from_wav_bytes(IR_WAV_BYTES, sample_rate, 0.01, 2048),
             prev_in: 0.0,
@@ -785,7 +785,14 @@ impl SynthChannel {
     }
 
     #[inline]
-    fn process(&mut self, raw_signal: f32, sample_rate: f32, u01: f32, white_n: f32) -> f32 {
+    fn process(
+        &mut self,
+        raw_signal: f32,
+        sample_rate: f32,
+        u01: f32,
+        white_n: f32,
+        throttle_load: f32,
+    ) -> f32 {
         let aa = self.antialiasing.fast_f(raw_signal);
         let f_in = self.jitter.fast_f(aa, u01);
         let f_dc = self.dc_filter.fast_f(f_in);
@@ -795,13 +802,14 @@ impl SynthChannel {
 
         let r = self.air_noise_lp.fast_f(white_n);
         let r_mixed = 0.15 + 0.85 * r;
-        let df_f_mix = 0.014_f32;
+        let df_f_mix = 0.008 + 0.024 * throttle_load;
         let mut v_in = f_p * df_f_mix + f * r_mixed * (1.0 - df_f_mix);
         if !v_in.is_finite() || v_in.is_subnormal() {
             v_in = 0.0;
         }
         let wet = self.convolution.fast_f(v_in);
-        wet * 0.88 + v_in * 0.0014
+        let dry_gain = 0.0008 + 0.0018 * throttle_load;
+        wet * 0.88 + v_in * dry_gain
     }
 }
 
@@ -1141,8 +1149,9 @@ impl EngineSim {
         let w_shared0 = 0.75 * w0 + 0.25 * w1;
         let w_shared1 = 0.75 * w1 + 0.25 * w0;
 
-        let v0 = self.synth_ch[0].process(staging[0], sr_f32, u_shared, w_shared0);
-        let v1 = self.synth_ch[1].process(staging[1], sr_f32, u_shared, w_shared1);
+        let throttle_load = self.effective_throttle.clamp(0.0, 1.0) as f32;
+        let v0 = self.synth_ch[0].process(staging[0], sr_f32, u_shared, w_shared0, throttle_load);
+        let v1 = self.synth_ch[1].process(staging[1], sr_f32, u_shared, w_shared1, throttle_load);
 
         let aa_l = self.out_antialias_l.fast_f(v0 * 0.78 + v1 * 0.22);
         let aa_r = self.out_antialias_r.fast_f(v1 * 0.78 + v0 * 0.22);
@@ -1491,7 +1500,7 @@ impl EngineSim {
                 cyl.unburnt_fuel = (cyl.unburnt_fuel - d_burn).max(0.0);
             }
             cyl.runner_gas.dissipate_excess_velocity();
-            cyl.runner_gas.flow_to_node(&mut self.collectors[bank], dt, 0.00185);
+            cyl.runner_gas.flow_to_node(&mut self.collectors[bank], dt, 0.0048);
             cyl.runner_gas.dissipate_excess_velocity();
             cyl.runner_gas.update_velocity(dt, 0.75);
 
@@ -1513,7 +1522,7 @@ impl EngineSim {
 
         for col in &mut self.collectors {
             col.dissipate_excess_velocity();
-            col.flow_to_atmosphere(dt, 0.0052);
+            col.flow_to_atmosphere(dt, 0.022);
             col.dissipate_excess_velocity();
             col.update_velocity(dt, 0.85);
         }
