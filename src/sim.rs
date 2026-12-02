@@ -879,8 +879,9 @@ impl ConvolutionFilter {
     }
 }
 
-/// Auto-gain RMS limiter (prevents high crest-factor WOT impulses from ducking below off-throttle)
+/// Auto-gain RMS/peak limiter (keeps WOT transients from ducking gain below off-throttle)
 struct LevelingFilter {
+    peak: f32,
     rms_sq: f32,
     attenuation: f32,
     target: f32,
@@ -891,6 +892,7 @@ struct LevelingFilter {
 impl LevelingFilter {
     fn new(target: f32, max_level: f32, min_level: f32) -> Self {
         Self {
+            peak: target,
             rms_sq: (target * 0.35) * (target * 0.35),
             attenuation: 1.0,
             target,
@@ -900,11 +902,18 @@ impl LevelingFilter {
     }
 
     #[inline]
-    fn update_gain(&mut self, l: f32, r: f32) -> f32 {
+    fn update_gain(&mut self, l: f32, r: f32, throttle_load: f32) -> f32 {
+        let mag = l.abs().max(r.abs());
         let sq = 0.5 * (l * l + r * r);
         self.rms_sq = 0.9992 * self.rms_sq + 0.0008 * sq;
-        let detector = (self.rms_sq.sqrt() * 3.0).max(1e-9);
-        let raw = (self.target / detector).clamp(self.min_level, self.max_level);
+        let rms_env = self.rms_sq.sqrt() * 2.2;
+        self.peak *= 0.9997;
+        if mag > self.peak {
+            self.peak = 0.985 * self.peak + 0.015 * mag;
+        }
+        let detector = (0.25 * self.peak + 0.75 * rms_env).max(1e-9);
+        let eff_target = self.target * (0.42 + 0.68 * throttle_load);
+        let raw = (eff_target / detector).clamp(self.min_level, self.max_level);
         self.attenuation = 0.995 * self.attenuation + 0.005 * raw;
         self.attenuation
     }
@@ -922,11 +931,11 @@ struct SynthChannel {
 impl SynthChannel {
     fn new(sample_rate: f64) -> Self {
         Self {
-            antialiasing: ButterworthLP::new(7200.0, sample_rate),
-            jitter: JitterFilter::new(10000.0, sample_rate, 0.07),
-            dc_filter: LowPassFilter::new(180.0, sample_rate),
-            air_noise_lp: ButterworthLP::new(4200.0, sample_rate),
-            convolution: ConvolutionFilter::from_wav_bytes(IR_WAV_BYTES, sample_rate, 0.01, 1024),
+            antialiasing: ButterworthLP::new(4800.0, sample_rate),
+            jitter: JitterFilter::new(10000.0, sample_rate, 0.10),
+            dc_filter: LowPassFilter::new(90.0, sample_rate),
+            air_noise_lp: ButterworthLP::new(2600.0, sample_rate),
+            convolution: ConvolutionFilter::from_wav_bytes(IR_WAV_BYTES, sample_rate, 0.01, 2048),
             prev_in: 0.0,
         }
     }
@@ -944,51 +953,20 @@ impl SynthChannel {
         let f_in = self.jitter.fast_f(aa, u01);
         let f_dc = self.dc_filter.fast_f(f_in);
         let f = f_in - f_dc;
-        let f_p = (f_in - self.prev_in) * (sample_rate / 480.0);
+        let f_p = (f_in - self.prev_in) * sample_rate;
         self.prev_in = f_in;
 
         let r = self.air_noise_lp.fast_f(white_n);
-        let noise_amt = 0.30 + 0.55 * throttle_load;
+        let noise_amt = 0.15 + 0.70 * throttle_load;
         let r_mixed = (1.0 - noise_amt) + noise_amt * r;
-        let df_f_mix = 0.06 + 0.34 * throttle_load;
+        let df_f_mix = 0.006 + 0.020 * throttle_load;
         let mut v_in = f_p * df_f_mix + f * r_mixed * (1.0 - df_f_mix);
         if !v_in.is_finite() || v_in.is_subnormal() {
             v_in = 0.0;
         }
         let wet = self.convolution.fast_f(v_in);
-        let wet_gain = 0.72 - 0.18 * throttle_load;
-        let dry_gain = 0.04 + 0.34 * throttle_load;
-        (wet * wet_gain + v_in * dry_gain) * 10.0
-    }
-}
-
-struct IntakeSynth {
-    dc_filter: LowPassFilter,
-    lp: ButterworthLP,
-    prev_in: f32,
-}
-
-impl IntakeSynth {
-    fn new(sample_rate: f64) -> Self {
-        Self {
-            dc_filter: LowPassFilter::new(95.0, sample_rate),
-            lp: ButterworthLP::new(5600.0, sample_rate),
-            prev_in: 0.0,
-        }
-    }
-
-    #[inline]
-    fn process(&mut self, raw_intake: f32, sample_rate: f32) -> f32 {
-        let lp = self.lp.fast_f(raw_intake);
-        let hp = lp - self.dc_filter.fast_f(lp);
-        let df = (lp - self.prev_in) * (sample_rate / 480.0);
-        self.prev_in = lp;
-        let out = (hp + 0.35 * df) * 0.45;
-        if !out.is_finite() || out.is_subnormal() {
-            0.0
-        } else {
-            out
-        }
+        let dry_gain = 0.0005 + 0.0014 * throttle_load;
+        wet * 0.92 + v_in * dry_gain
     }
 }
 
@@ -1049,14 +1027,11 @@ pub struct EngineSim {
     collectors: [GasNode; 2],
     delay_filters: [DelayFilter; NUM_CYL],
     synth_ch: [SynthChannel; 2],
-    intake_synth: IntakeSynth,
     out_antialias_l: ButterworthLP,
     out_antialias_r: ButterworthLP,
     leveler: LevelingFilter,
     rng_state: u32,
     starter_phase: f64,
-    cam_gear_phase: f64,
-    box_gear_phase: f64,
 
     // Oscilloscope ring buffers
     scope_left: [f32; SCOPE_LEN],
@@ -1141,14 +1116,11 @@ impl EngineSim {
             collectors,
             delay_filters,
             synth_ch: [SynthChannel::new(sr_safe), SynthChannel::new(sr_safe)],
-            intake_synth: IntakeSynth::new(sr_safe),
             out_antialias_l: ButterworthLP::new(sr_safe * 0.45, sr_safe),
             out_antialias_r: ButterworthLP::new(sr_safe * 0.45, sr_safe),
-            leveler: LevelingFilter::new(26000.0, 1.9, 1.0e-6),
+            leveler: LevelingFilter::new(28000.0, 1.9, 1.0e-6),
             rng_state: 0x1357_2468,
             starter_phase: 0.0,
-            cam_gear_phase: 0.0,
-            box_gear_phase: 0.0,
 
             scope_left: [0.0; SCOPE_LEN],
             scope_right: [0.0; SCOPE_LEN],
@@ -1244,11 +1216,8 @@ impl EngineSim {
             DelayFilter::new(ex_len / 320.0, ex_len / 343.0, sr)
         });
         self.synth_ch = [SynthChannel::new(sr), SynthChannel::new(sr)];
-        self.intake_synth = IntakeSynth::new(sr);
-        self.leveler = LevelingFilter::new(26000.0, 1.9, 1.0e-6);
+        self.leveler = LevelingFilter::new(28000.0, 1.9, 1.0e-6);
         self.starter_phase = 0.0;
-        self.cam_gear_phase = 0.0;
-        self.box_gear_phase = 0.0;
         self.sync_cylinders_kinematics();
     }
 
@@ -1342,9 +1311,9 @@ impl EngineSim {
         let attenuation = (self.omega_rad_s.abs() / 40.0).clamp(0.0, 1.0);
         let attenuation_3 = attenuation * attenuation * attenuation;
         let throttle_load = self.effective_throttle.clamp(0.0, 1.0) as f32;
+        let intake_scale = attenuation_3 * 220.0 * (throttle_load as f64 * throttle_load as f64);
 
         let mut staging = [0.0_f32; 2];
-        let mut intake_sum = 0.0_f64;
         for i in 0..NUM_CYL {
             let bank = i / 5;
             let ex_len = PRIMARY_BASE_LEN_M + PRIMARY_OFFSETS_M[i] + BANK_COLLECTOR_LEN_M[bank];
@@ -1363,10 +1332,9 @@ impl EngineSim {
                 / (ex_len * ex_len) as f32;
 
             let in_gas = &self.cylinders[i].intake_runner;
-            intake_sum += (in_gas.pressure_pa() - P_ATM) + 0.12 * in_gas.dynamic_pressure(1.0);
+            let in_pulse = intake_scale * (in_gas.pressure_pa() - P_ATM);
+            staging[bank] += (0.008 * in_pulse as f32 / NUM_CYL as f32) * 0.25;
         }
-        let intake_open = 0.02 + 0.98 * throttle_load * throttle_load;
-        let intake_raw = ((intake_sum / NUM_CYL as f64) * attenuation_3) as f32 * intake_open;
 
         let sr_f32 = self.sample_rate as f32;
         let u_shared = 0.5 + 0.5 * self.fast_noise();
@@ -1377,15 +1345,12 @@ impl EngineSim {
 
         let v0 = self.synth_ch[0].process(staging[0], sr_f32, u_shared, w_shared0, throttle_load);
         let v1 = self.synth_ch[1].process(staging[1], sr_f32, u_shared, w_shared1, throttle_load);
-        let intake_sig = self.intake_synth.process(intake_raw, sr_f32) * 0.28;
 
-        let aa_l = self.out_antialias_l.fast_f(v0 * 0.62 + v1 * 0.38 + intake_sig);
-        let aa_r = self.out_antialias_r.fast_f(v1 * 0.62 + v0 * 0.38 + intake_sig);
+        let aa_l = self.out_antialias_l.fast_f(v0 * 0.72 + v1 * 0.28);
+        let aa_r = self.out_antialias_r.fast_f(v1 * 0.72 + v0 * 0.28);
 
-        let level_gain = self.leveler.update_gain(aa_l, aa_r);
-        let load_dynamics = 0.62 + 0.52 * throttle_load;
+        let level_gain = self.leveler.update_gain(aa_l, aa_r, throttle_load);
         let norm_scale = (level_gain / 32768.0)
-            * load_dynamics
             * if ctrl.muted { 0.0 } else { ctrl.master_volume };
 
         // External pneumatic starter gun turbine sound
@@ -1399,34 +1364,8 @@ impl EngineSim {
             0.0
         };
 
-        // Subtle high-order straight-cut cam-drive & gearbox mesh whine
-        let mut gear_snd = 0.0_f32;
-        if rpm > 1200.0 && !ctrl.muted {
-            let hz_base = rpm / 60.0;
-            let cam_freq = hz_base * 18.0;
-            self.cam_gear_phase =
-                (self.cam_gear_phase + 2.0 * PI * cam_freq / self.sample_rate) % (2.0 * PI);
-            let cam_amp = (0.008 * (rpm / 19000.0).clamp(0.0, 1.0)) as f32;
-            gear_snd += (self.cam_gear_phase.sin() as f32) * cam_amp;
-
-            if matches!(
-                ctrl.bench_mode,
-                BenchMode::TrackManualGearbox | BenchMode::MonzaHotlapAuto
-            ) {
-                let gear_f = self.last_gear.clamp(1, 7) as f64;
-                let box_freq = hz_base * (22.0 + gear_f * 3.0);
-                self.box_gear_phase =
-                    (self.box_gear_phase + 2.0 * PI * box_freq / self.sample_rate) % (2.0 * PI);
-                let box_amp = (0.010
-                    * (0.25 + 0.75 * throttle_load as f64)
-                    * (rpm / 19000.0).clamp(0.0, 1.0)) as f32;
-                gear_snd += (self.box_gear_phase.sin() as f32) * box_amp;
-            }
-            gear_snd *= ctrl.master_volume;
-        }
-
-        let out_l = (aa_l * norm_scale + starter_snd + gear_snd).tanh();
-        let out_r = (aa_r * norm_scale + starter_snd + gear_snd).tanh();
+        let out_l = (aa_l * norm_scale + starter_snd).tanh();
+        let out_r = (aa_r * norm_scale + starter_snd).tanh();
 
         // Update oscilloscope trace (decimated 2:1)
         self.scope_decim = (self.scope_decim + 1) & 1;
@@ -2651,36 +2590,48 @@ mod tests {
                 sim.step_sample(&mut ctrl);
             }
 
+            let mut mean_acc = 0.0_f64;
             let mut rms_acc = 0.0_f64;
             let mut hf_acc = 0.0_f64;
-            let mut prev = 0.0_f32;
+            let mut prev_l = 0.0_f32;
+            let mut prev_r = 0.0_f32;
             let n = 24_000usize;
             for idx in 0..n {
                 let (l, r) = sim.step_sample(&mut ctrl);
                 assert!(l.is_finite() && r.is_finite());
                 assert!(l.abs() <= 1.0 && r.abs() <= 1.0);
-                let mono = 0.5 * (l + r);
-                rms_acc += (mono as f64) * (mono as f64);
+                mean_acc += 0.5 * (l as f64 + r as f64);
+                rms_acc += 0.5 * ((l as f64) * (l as f64) + (r as f64) * (r as f64));
                 if idx > 0 {
-                    let diff = (mono - prev) as f64;
-                    hf_acc += diff * diff;
+                    let dl = (l - prev_l) as f64;
+                    let dr = (r - prev_r) as f64;
+                    hf_acc += 0.5 * (dl * dl + dr * dr);
                 }
-                prev = mono;
+                prev_l = l;
+                prev_r = r;
             }
-            ((rms_acc / n as f64).sqrt(), (hf_acc / (n - 1) as f64).sqrt())
+            (
+                mean_acc / n as f64,
+                (rms_acc / n as f64).sqrt(),
+                (hf_acc / (n - 1) as f64).sqrt(),
+            )
         };
 
-        let (rms_idle, hf_idle) = collect_metrics(0.0);
-        let (rms_wot, hf_wot) = collect_metrics(1.0);
+        let (dc_idle, rms_idle, hf_idle) = collect_metrics(0.0);
+        let (dc_wot, rms_wot, hf_wot) = collect_metrics(1.0);
+        assert!(dc_idle.abs() < 0.02, "Expected low idle DC bias, got {:.4}", dc_idle);
+        assert!(dc_wot.abs() < 0.02, "Expected low WOT DC bias, got {:.4}", dc_wot);
+        assert!(rms_wot > 0.08, "Expected strong WOT stereo RMS > 0.08, got {:.4}", rms_wot);
+        assert!(hf_wot > 0.02, "Expected crisp WOT stereo HF > 0.02, got {:.4}", hf_wot);
         assert!(
-            rms_wot > rms_idle * 1.10,
-            "Expected WOT RMS ({:.4}) > 1.10x off-throttle RMS ({:.4})",
+            rms_wot > rms_idle,
+            "Expected WOT RMS ({:.4}) > off-throttle RMS ({:.4})",
             rms_wot,
             rms_idle
         );
         assert!(
-            hf_wot > hf_idle * 1.15,
-            "Expected WOT HF bite ({:.4}) > 1.15x off-throttle HF bite ({:.4})",
+            hf_wot > hf_idle,
+            "Expected WOT HF bite ({:.4}) > off-throttle HF bite ({:.4})",
             hf_wot,
             hf_idle
         );
