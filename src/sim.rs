@@ -24,14 +24,42 @@ pub const DISP_VOL_M3: f64 = PISTON_AREA_M2 * STROKE_M;
 pub const CLEARANCE_VOL_M3: f64 = DISP_VOL_M3 / (COMPRESSION_RATIO - 1.0);
 
 const R_AIR: f64 = 287.05;
-const GAMMA_AIR: f64 = 1.30; // Cycle-mean gamma for hot F1 combustion gases
-const CV_GAS: f64 = R_AIR / (GAMMA_AIR - 1.0);
+const CV_A: f64 = 658.0;
+const CV_B: f64 = 0.20;
 const P_ATM: f64 = 101_325.0;
 const T_ATM: f64 = 298.15;
 const Q_LHV_FUEL: f64 = 44.0e6; // J/kg gasoline
 const AFR_STOICH: f64 = 14.7;
 const ENGINE_INERTIA: f64 = 0.036; // kg*m^2 (ultra-light titanium crank + carbon clutch)
 const FOUR_PI: f64 = 4.0 * PI;
+
+#[inline]
+pub fn gas_cv(t: f64) -> f64 {
+    CV_A + CV_B * t.clamp(200.0, 3600.0)
+}
+
+#[inline]
+pub fn gas_gamma(t: f64) -> f64 {
+    1.0 + R_AIR / gas_cv(t)
+}
+
+#[inline]
+pub fn u_spec(t: f64) -> f64 {
+    let tc = t.clamp(200.0, 3600.0);
+    CV_A * tc + 0.5 * CV_B * tc * tc
+}
+
+#[inline]
+pub fn h_spec(t: f64) -> f64 {
+    let tc = t.clamp(200.0, 3600.0);
+    (CV_A + R_AIR) * tc + 0.5 * CV_B * tc * tc
+}
+
+#[inline]
+pub fn temp_from_u_spec(u: f64) -> f64 {
+    let u_safe = u.max(u_spec(200.0));
+    ((-CV_A + (CV_A * CV_A + 2.0 * CV_B * u_safe).sqrt()) / CV_B).clamp(200.0, 3400.0)
+}
 
 // 7-speed F1 sequential gearbox (Monza 2004 ratios)
 pub const GEAR_RATIOS: [f64; 7] = [2.85, 2.22, 1.80, 1.50, 1.29, 1.16, 1.08];
@@ -298,7 +326,22 @@ impl GasNode {
     fn new(volume: f64, area: f64) -> Self {
         let length = (volume / area.max(1e-6)).max(0.05);
         let n_mass = (P_ATM * volume) / (R_AIR * T_ATM);
-        let e_internal = n_mass * CV_GAS * T_ATM;
+        let e_internal = n_mass * u_spec(T_ATM);
+        Self {
+            n_mass,
+            e_internal,
+            volume,
+            area,
+            length,
+            momentum_x: 0.0,
+        }
+    }
+
+    fn new_at_pressure(volume: f64, area: f64, pressure_pa: f64, temp_k: f64) -> Self {
+        let length = (volume / area.max(1e-6)).max(0.05);
+        let t = temp_k.clamp(200.0, 3400.0);
+        let n_mass = (pressure_pa.max(1_000.0) * volume) / (R_AIR * t);
+        let e_internal = n_mass * u_spec(t);
         Self {
             n_mass,
             e_internal,
@@ -311,17 +354,18 @@ impl GasNode {
 
     #[inline]
     fn temp_k(&self) -> f64 {
-        (self.e_internal / (self.n_mass.max(1e-8) * CV_GAS)).clamp(200.0, 3400.0)
+        temp_from_u_spec(self.e_internal / self.n_mass.max(1e-8))
     }
 
     #[inline]
     fn pressure_pa(&self) -> f64 {
-        (self.e_internal * (GAMMA_AIR - 1.0) / self.volume).clamp(8_000.0, 4.0e6)
+        (self.n_mass * R_AIR * self.temp_k() / self.volume).clamp(8_000.0, 4.0e6)
     }
 
     #[inline]
     fn speed_of_sound(&self) -> f64 {
-        (GAMMA_AIR * R_AIR * self.temp_k()).sqrt()
+        let t = self.temp_k();
+        (gas_gamma(t) * R_AIR * t).sqrt()
     }
 
     #[inline]
@@ -330,14 +374,21 @@ impl GasNode {
             return 0.0;
         }
         let v = (self.momentum_x / self.n_mass) * dir_x;
-        if v <= 0.0 {
+        if v <= 1e-4 {
             return 0.0;
         }
-        let p_static = self.pressure_pa();
-        let c = self.speed_of_sound();
+        let t = self.temp_k();
+        let g = gas_gamma(t);
+        let p_static = (self.n_mass * R_AIR * t / self.volume).clamp(8_000.0, 4.0e6);
+        let c = (g * R_AIR * t).sqrt();
         let mach2 = ((v * v) / (c * c)).min(1.0);
-        let x = 1.0 + 0.5 * (GAMMA_AIR - 1.0) * mach2;
-        p_static * (x.powf(GAMMA_AIR / (GAMMA_AIR - 1.0)) - 1.0)
+        let m4 = mach2 * mach2;
+        let m6 = m4 * mach2;
+        let factor = 1.0
+            + 0.25 * mach2
+            + ((2.0 - g) / 24.0) * m4
+            + ((2.0 - g) * (3.0 - 2.0 * g) / 192.0) * m6;
+        p_static * (0.5 * g * mach2) * factor
     }
 
     #[inline]
@@ -352,7 +403,8 @@ impl GasNode {
             let v_new = c * v.signum();
             let de_k = 0.5 * self.n_mass * (v * v - v_new * v_new);
             self.momentum_x = self.n_mass * v_new;
-            self.e_internal = (self.e_internal + de_k).max(self.n_mass * CV_GAS * 200.0);
+            self.e_internal = (self.e_internal + de_k)
+                .clamp(self.n_mass * u_spec(200.0), self.n_mass * u_spec(3400.0));
         }
     }
 
@@ -361,15 +413,48 @@ impl GasNode {
         if self.n_mass <= 1e-8 {
             return;
         }
-        let p_fwd = self.dynamic_pressure(1.0);
-        let p_bwd = self.dynamic_pressure(-1.0);
-        let d_mom = (p_fwd - p_bwd) * self.area * dt * beta;
         let v0 = self.momentum_x / self.n_mass;
+        if v0.abs() <= 1e-4 {
+            return;
+        }
+        let dp_dir = if v0 > 0.0 {
+            self.dynamic_pressure(1.0)
+        } else {
+            -self.dynamic_pressure(-1.0)
+        };
+        let d_mom = dp_dir * self.area * dt * beta;
         self.momentum_x = (self.momentum_x - d_mom).clamp(-self.n_mass * 900.0, self.n_mass * 900.0);
         let v1 = self.momentum_x / self.n_mass;
         self.e_internal = (self.e_internal - 0.5 * self.n_mass * (v1 * v1 - v0 * v0))
-            .max(self.n_mass * CV_GAS * 200.0);
-        let _ = self.length;
+            .clamp(self.n_mass * u_spec(200.0), self.n_mass * u_spec(3400.0));
+    }
+
+    #[inline]
+    fn cool_to_ambient(&mut self, dt: f64, wall_area: f64, h_conv: f64, t_amb: f64) {
+        if self.n_mass <= 1e-8 {
+            return;
+        }
+        let t = self.temp_k();
+        let dq = h_conv * wall_area * (t - t_amb) * dt;
+        self.e_internal = (self.e_internal - dq)
+            .clamp(self.n_mass * u_spec(220.0), self.n_mass * u_spec(3400.0));
+    }
+
+    #[inline]
+    fn resize_open_volume(&mut self, new_length: f64, p_ref: f64, t_ref: f64) {
+        let new_len = new_length.max(0.05);
+        let new_vol = (self.area * new_len).max(1.0e-5);
+        let dv = new_vol - self.volume;
+        if dv.abs() > 1e-12 {
+            let t_safe = t_ref.clamp(200.0, 3400.0);
+            let rho_ref = (p_ref / (R_AIR * t_safe)).clamp(0.05, 5.0);
+            let dm = rho_ref * dv;
+            self.n_mass = (self.n_mass + dm).max(1.0e-7);
+            self.e_internal = (self.e_internal + dm * u_spec(t_safe))
+                .clamp(self.n_mass * u_spec(200.0), self.n_mass * u_spec(3400.0));
+            self.volume = new_vol;
+            self.length = new_len;
+        }
     }
 
     #[inline]
@@ -381,65 +466,105 @@ impl GasNode {
             let rho = (m_old / self.volume).max(0.05);
             let v_jet = ((dm_safe / dt.max(1e-7)) / (rho * self.area)).clamp(0.0, c);
             self.n_mass += dm_safe;
-            self.e_internal += dm_safe * GAMMA_AIR * CV_GAS * cyl_temp;
+            self.e_internal = (self.e_internal + dm_safe * h_spec(cyl_temp))
+                .clamp(self.n_mass * u_spec(200.0), self.n_mass * u_spec(3400.0));
             self.momentum_x += v_jet * dm_safe;
         } else if dm < 0.0 {
             let out = (-dm).min(m_old * 0.35);
+            let t_self = self.temp_k();
             let frac = out / m_old;
-            self.n_mass -= out;
-            self.e_internal *= 1.0 - frac;
+            self.n_mass = (self.n_mass - out).max(1e-8);
+            self.e_internal = (self.e_internal - out * h_spec(t_self))
+                .clamp(self.n_mass * u_spec(200.0), self.n_mass * u_spec(3400.0));
             self.momentum_x *= 1.0 - frac;
         }
     }
 
     #[inline]
+    fn flow_to_cylinder_intake(&mut self, dm_into_cyl: f64, cyl_temp: f64, dt: f64) {
+        let m_old = self.n_mass.max(1e-8);
+        let c = self.speed_of_sound();
+        if dm_into_cyl > 0.0 {
+            let out = dm_into_cyl.min(m_old * 0.35);
+            let t_self = self.temp_k();
+            let frac = out / m_old;
+            self.n_mass = (self.n_mass - out).max(1e-8);
+            self.e_internal = (self.e_internal - out * h_spec(t_self))
+                .clamp(self.n_mass * u_spec(200.0), self.n_mass * u_spec(3400.0));
+            self.momentum_x *= 1.0 - frac;
+        } else if dm_into_cyl < 0.0 {
+            let rev = (-dm_into_cyl).min(m_old * 0.35);
+            let rho = (m_old / self.volume).max(0.05);
+            let v_jet = ((rev / dt.max(1e-7)) / (rho * self.area)).clamp(0.0, c);
+            self.n_mass += rev;
+            self.e_internal = (self.e_internal + rev * h_spec(cyl_temp))
+                .clamp(self.n_mass * u_spec(200.0), self.n_mass * u_spec(3400.0));
+            self.momentum_x -= v_jet * rev;
+        }
+    }
+
+    #[inline]
     fn flow_to_node(&mut self, sink: &mut GasNode, dt: f64, flow_area: f64) {
+        let t0 = self.temp_k();
+        let t1 = sink.temp_k();
         let p0 = self.pressure_pa() + self.dynamic_pressure(1.0);
         let p1 = sink.pressure_pa() + sink.dynamic_pressure(-1.0);
-        let dm_rate = orifice_mass_flow(p0, self.temp_k(), p1, sink.temp_k(), flow_area);
+        let dm_rate = orifice_mass_flow(p0, t0, p1, t1, flow_area);
         let mut dm = dm_rate * dt;
         let max_src = self.n_mass * 0.25;
         let max_snk = sink.n_mass * 0.25;
         dm = dm.clamp(-max_snk, max_src);
         if dm > 0.0 {
             let frac = dm / self.n_mass.max(1e-8);
-            let de = self.e_internal * GAMMA_AIR * frac;
+            let de = dm * h_spec(t0);
             let dp = self.momentum_x * frac;
             let rho_snk = (sink.n_mass / sink.volume).max(0.05);
             let v_jet = ((dm / dt.max(1e-7)) / (rho_snk * sink.area)).clamp(0.0, sink.speed_of_sound());
-            self.n_mass -= dm;
-            self.e_internal = (self.e_internal - de).max(self.n_mass * CV_GAS * 200.0);
+            self.n_mass = (self.n_mass - dm).max(1e-8);
+            self.e_internal = (self.e_internal - de)
+                .clamp(self.n_mass * u_spec(200.0), self.n_mass * u_spec(3400.0));
             self.momentum_x -= dp;
             sink.n_mass += dm;
-            sink.e_internal += de;
+            sink.e_internal = (sink.e_internal + de)
+                .clamp(sink.n_mass * u_spec(200.0), sink.n_mass * u_spec(3400.0));
             sink.momentum_x += dp + v_jet * dm;
         } else if dm < 0.0 {
             let back = -dm;
             let frac = back / sink.n_mass.max(1e-8);
-            let de = sink.e_internal * GAMMA_AIR * frac;
-            sink.n_mass -= back;
-            sink.e_internal = (sink.e_internal - de).max(sink.n_mass * CV_GAS * 200.0);
+            let de = back * h_spec(t1);
+            sink.n_mass = (sink.n_mass - back).max(1e-8);
+            sink.e_internal = (sink.e_internal - de)
+                .clamp(sink.n_mass * u_spec(200.0), sink.n_mass * u_spec(3400.0));
             sink.momentum_x *= 1.0 - frac;
             self.n_mass += back;
-            self.e_internal += de;
+            self.e_internal = (self.e_internal + de)
+                .clamp(self.n_mass * u_spec(200.0), self.n_mass * u_spec(3400.0));
         }
     }
 
     #[inline]
     fn flow_to_atmosphere(&mut self, dt: f64, flow_area: f64) {
+        self.flow_to_boundary(dt, flow_area, P_ATM, T_ATM);
+    }
+
+    #[inline]
+    fn flow_to_boundary(&mut self, dt: f64, flow_area: f64, p_amb: f64, t_amb: f64) {
+        let t0 = self.temp_k();
         let p0 = self.pressure_pa() + self.dynamic_pressure(1.0);
-        let dm_rate = orifice_mass_flow(p0, self.temp_k(), P_ATM, T_ATM, flow_area);
-        let dm = (dm_rate * dt).clamp(-self.n_mass * 0.2, self.n_mass * 0.35);
+        let dm_rate = orifice_mass_flow(p0, t0, p_amb, t_amb, flow_area);
+        let dm = (dm_rate * dt).clamp(-self.n_mass * 0.25, self.n_mass * 0.35);
         if dm > 0.0 {
             let frac = dm / self.n_mass.max(1e-8);
-            self.n_mass -= dm;
-            self.e_internal = (self.e_internal * (1.0 - GAMMA_AIR * frac))
-                .max(self.n_mass * CV_GAS * 200.0);
+            let de = dm * h_spec(t0);
+            self.n_mass = (self.n_mass - dm).max(1e-8);
+            self.e_internal = (self.e_internal - de)
+                .clamp(self.n_mass * u_spec(200.0), self.n_mass * u_spec(3400.0));
             self.momentum_x *= 1.0 - frac;
         } else if dm < 0.0 {
             let inflow = -dm;
             self.n_mass += inflow;
-            self.e_internal += inflow * GAMMA_AIR * CV_GAS * T_ATM;
+            self.e_internal = (self.e_internal + inflow * h_spec(t_amb))
+                .clamp(self.n_mass * u_spec(200.0), self.n_mass * u_spec(3400.0));
         }
     }
 }
@@ -456,6 +581,7 @@ struct Cylinder {
     comb_progress: f64,
     combusting: bool,
     comb_start_rad: f64,
+    burn_dur_rad: f64,
     comb_energy_total: f64,
     prev_local_angle: f64,
     spark_timer: f64,
@@ -466,6 +592,7 @@ struct Cylinder {
     exhaust_lift: f64,
     piston_x: f64,
     spark_cut_this_cycle: bool,
+    intake_runner: GasNode,
     runner_gas: GasNode,
 }
 
@@ -473,6 +600,8 @@ impl Cylinder {
     fn new(idx: usize, firing_offset_rad: f64) -> Self {
         let vol = CLEARANCE_VOL_M3;
         let air_mass = (P_ATM * vol) / (R_AIR * T_ATM);
+        let in_area = 0.00205;
+        let in_len = 0.085 + 0.135;
         let runner_area = 0.00185;
         let runner_vol = 50.0e-6 + runner_area * (PRIMARY_BASE_LEN_M + PRIMARY_OFFSETS_M[idx]);
         Self {
@@ -486,6 +615,7 @@ impl Cylinder {
             comb_progress: 0.0,
             combusting: false,
             comb_start_rad: 0.0,
+            burn_dur_rad: 1.10,
             comb_energy_total: 0.0,
             prev_local_angle: 0.0,
             spark_timer: 0.0,
@@ -496,33 +626,42 @@ impl Cylinder {
             exhaust_lift: 0.0,
             piston_x: 0.0,
             spark_cut_this_cycle: false,
+            intake_runner: GasNode::new(in_area * in_len, in_area),
             runner_gas: GasNode::new(runner_vol, runner_area),
         }
     }
 }
 
-/// Fixed-sample delay line (ported from engine-sim's DelayFilter)
+/// Fixed/variable-sample delay line (ported from engine-sim's DelayFilter)
 struct DelayFilter {
     buf: Vec<f32>,
     ptr: usize,
-    delay: usize,
+    cur_delay: f32,
 }
 
 impl DelayFilter {
-    fn new(delay_sec: f64, sample_rate: f64) -> Self {
-        let delay = (delay_sec * sample_rate).round().max(1.0) as usize;
+    fn new(max_delay_sec: f64, initial_delay_sec: f64, sample_rate: f64) -> Self {
+        let max_delay = (max_delay_sec * sample_rate).ceil().max(4.0) as usize;
+        let init_delay = (initial_delay_sec * sample_rate)
+            .clamp(1.0, (max_delay - 2) as f64) as f32;
         Self {
-            buf: vec![0.0; delay + 4],
+            buf: vec![0.0; max_delay + 4],
             ptr: 0,
-            delay,
+            cur_delay: init_delay,
         }
     }
 
     #[inline]
-    fn fast_f(&mut self, sample: f32) -> f32 {
+    fn fast_f_var(&mut self, sample: f32, target_delay_samples: f32) -> f32 {
         let len = self.buf.len();
-        let read_idx = (self.ptr + len - self.delay) % len;
-        let out = self.buf[read_idx];
+        let max_d = (len - 3) as f32;
+        let clamped_target = target_delay_samples.clamp(1.0, max_d);
+        self.cur_delay += (clamped_target - self.cur_delay) * 0.0002;
+        let d0 = self.cur_delay.floor() as usize;
+        let frac = self.cur_delay - d0 as f32;
+        let i0 = (self.ptr + len - d0) % len;
+        let i1 = (self.ptr + len - (d0 + 1)) % len;
+        let out = self.buf[i0] * (1.0 - frac) + self.buf[i1] * frac;
         self.buf[self.ptr] = sample;
         self.ptr = (self.ptr + 1) % len;
         out
@@ -720,17 +859,29 @@ impl ConvolutionFilter {
         self.history[self.ptr] = sample;
         self.history[self.ptr + self.len] = sample;
         let h = &self.history[self.ptr..self.ptr + self.len];
-        let mut acc = 0.0_f32;
-        for (k, s) in self.kernel.iter().zip(h.iter()) {
+        let mut a0 = 0.0_f32;
+        let mut a1 = 0.0_f32;
+        let mut a2 = 0.0_f32;
+        let mut a3 = 0.0_f32;
+        let mut k_chunks = self.kernel.chunks_exact(4);
+        let mut h_chunks = h.chunks_exact(4);
+        for (kc, hc) in (&mut k_chunks).zip(&mut h_chunks) {
+            a0 += kc[0] * hc[0];
+            a1 += kc[1] * hc[1];
+            a2 += kc[2] * hc[2];
+            a3 += kc[3] * hc[3];
+        }
+        let mut acc = (a0 + a1) + (a2 + a3);
+        for (&k, &s) in k_chunks.remainder().iter().zip(h_chunks.remainder().iter()) {
             acc += k * s;
         }
         acc
     }
 }
 
-/// Auto-gain peak limiter (ported from engine-sim's LevelingFilter)
+/// Auto-gain RMS limiter (prevents high crest-factor WOT impulses from ducking below off-throttle)
 struct LevelingFilter {
-    peak: f32,
+    rms_sq: f32,
     attenuation: f32,
     target: f32,
     max_level: f32,
@@ -740,7 +891,7 @@ struct LevelingFilter {
 impl LevelingFilter {
     fn new(target: f32, max_level: f32, min_level: f32) -> Self {
         Self {
-            peak: target,
+            rms_sq: (target * 0.35) * (target * 0.35),
             attenuation: 1.0,
             target,
             max_level,
@@ -749,15 +900,11 @@ impl LevelingFilter {
     }
 
     #[inline]
-    fn update_gain(&mut self, mag: f32) -> f32 {
-        self.peak *= 0.9995;
-        if mag > self.peak {
-            self.peak = mag;
-        }
-        if self.peak <= 1e-9 {
-            return self.attenuation;
-        }
-        let raw = (self.target / self.peak).clamp(self.min_level, self.max_level);
+    fn update_gain(&mut self, l: f32, r: f32) -> f32 {
+        let sq = 0.5 * (l * l + r * r);
+        self.rms_sq = 0.9992 * self.rms_sq + 0.0008 * sq;
+        let detector = (self.rms_sq.sqrt() * 3.0).max(1e-9);
+        let raw = (self.target / detector).clamp(self.min_level, self.max_level);
         self.attenuation = 0.995 * self.attenuation + 0.005 * raw;
         self.attenuation
     }
@@ -775,11 +922,11 @@ struct SynthChannel {
 impl SynthChannel {
     fn new(sample_rate: f64) -> Self {
         Self {
-            antialiasing: ButterworthLP::new(3800.0, sample_rate),
-            jitter: JitterFilter::new(10000.0, sample_rate, 0.10),
-            dc_filter: LowPassFilter::new(130.0, sample_rate),
-            air_noise_lp: ButterworthLP::new(2400.0, sample_rate),
-            convolution: ConvolutionFilter::from_wav_bytes(IR_WAV_BYTES, sample_rate, 0.01, 2048),
+            antialiasing: ButterworthLP::new(7200.0, sample_rate),
+            jitter: JitterFilter::new(10000.0, sample_rate, 0.07),
+            dc_filter: LowPassFilter::new(180.0, sample_rate),
+            air_noise_lp: ButterworthLP::new(4200.0, sample_rate),
+            convolution: ConvolutionFilter::from_wav_bytes(IR_WAV_BYTES, sample_rate, 0.01, 1024),
             prev_in: 0.0,
         }
     }
@@ -797,19 +944,51 @@ impl SynthChannel {
         let f_in = self.jitter.fast_f(aa, u01);
         let f_dc = self.dc_filter.fast_f(f_in);
         let f = f_in - f_dc;
-        let f_p = (f_in - self.prev_in) * sample_rate;
+        let f_p = (f_in - self.prev_in) * (sample_rate / 480.0);
         self.prev_in = f_in;
 
         let r = self.air_noise_lp.fast_f(white_n);
-        let r_mixed = 0.15 + 0.85 * r;
-        let df_f_mix = 0.008 + 0.024 * throttle_load;
+        let noise_amt = 0.30 + 0.55 * throttle_load;
+        let r_mixed = (1.0 - noise_amt) + noise_amt * r;
+        let df_f_mix = 0.06 + 0.34 * throttle_load;
         let mut v_in = f_p * df_f_mix + f * r_mixed * (1.0 - df_f_mix);
         if !v_in.is_finite() || v_in.is_subnormal() {
             v_in = 0.0;
         }
         let wet = self.convolution.fast_f(v_in);
-        let dry_gain = 0.0008 + 0.0018 * throttle_load;
-        wet * 0.88 + v_in * dry_gain
+        let wet_gain = 0.72 - 0.18 * throttle_load;
+        let dry_gain = 0.04 + 0.34 * throttle_load;
+        (wet * wet_gain + v_in * dry_gain) * 10.0
+    }
+}
+
+struct IntakeSynth {
+    dc_filter: LowPassFilter,
+    lp: ButterworthLP,
+    prev_in: f32,
+}
+
+impl IntakeSynth {
+    fn new(sample_rate: f64) -> Self {
+        Self {
+            dc_filter: LowPassFilter::new(95.0, sample_rate),
+            lp: ButterworthLP::new(5600.0, sample_rate),
+            prev_in: 0.0,
+        }
+    }
+
+    #[inline]
+    fn process(&mut self, raw_intake: f32, sample_rate: f32) -> f32 {
+        let lp = self.lp.fast_f(raw_intake);
+        let hp = lp - self.dc_filter.fast_f(lp);
+        let df = (lp - self.prev_in) * (sample_rate / 480.0);
+        self.prev_in = lp;
+        let out = (hp + 0.35 * df) * 0.45;
+        if !out.is_finite() || out.is_subnormal() {
+            0.0
+        } else {
+            out
+        }
     }
 }
 
@@ -866,14 +1045,18 @@ pub struct EngineSim {
     monza_sector_name: &'static str,
 
     // Audio DSP state (engine-sim architecture)
+    airbox_gas: GasNode,
     collectors: [GasNode; 2],
     delay_filters: [DelayFilter; NUM_CYL],
     synth_ch: [SynthChannel; 2],
+    intake_synth: IntakeSynth,
     out_antialias_l: ButterworthLP,
     out_antialias_r: ButterworthLP,
     leveler: LevelingFilter,
     rng_state: u32,
     starter_phase: f64,
+    cam_gear_phase: f64,
+    box_gear_phase: f64,
 
     // Oscilloscope ring buffers
     scope_left: [f32; SCOPE_LEN],
@@ -900,7 +1083,7 @@ impl EngineSim {
         let delay_filters = std::array::from_fn(|i| {
             let bank = i / 5;
             let ex_len = PRIMARY_BASE_LEN_M + PRIMARY_OFFSETS_M[i] + BANK_COLLECTOR_LEN_M[bank];
-            DelayFilter::new(ex_len / 343.0, sr_safe)
+            DelayFilter::new(ex_len / 320.0, ex_len / 343.0, sr_safe)
         });
         let col_area = 0.0052;
         let collectors = [
@@ -954,14 +1137,18 @@ impl EngineSim {
             monza_dist_m: 0.0,
             monza_sector_name: "Pit Lane",
 
+            airbox_gas: GasNode::new(0.010, 0.018),
             collectors,
             delay_filters,
             synth_ch: [SynthChannel::new(sr_safe), SynthChannel::new(sr_safe)],
+            intake_synth: IntakeSynth::new(sr_safe),
             out_antialias_l: ButterworthLP::new(sr_safe * 0.45, sr_safe),
             out_antialias_r: ButterworthLP::new(sr_safe * 0.45, sr_safe),
             leveler: LevelingFilter::new(26000.0, 1.9, 1.0e-6),
             rng_state: 0x1357_2468,
             starter_phase: 0.0,
+            cam_gear_phase: 0.0,
+            box_gear_phase: 0.0,
 
             scope_left: [0.0; SCOPE_LEN],
             scope_right: [0.0; SCOPE_LEN],
@@ -989,6 +1176,21 @@ impl EngineSim {
         self.omega_rad_s = (ctrl.idle_rpm_target * 2.0 * PI / 60.0).max(400.0);
         self.idle_integral = 0.052;
         self.plenum_pressure_pa = 32_000.0;
+        self.airbox_gas = GasNode::new(0.010, 0.018);
+        for c in &mut self.cylinders {
+            c.intake_runner = GasNode::new_at_pressure(
+                c.intake_runner.volume,
+                c.intake_runner.area,
+                32_000.0,
+                T_ATM,
+            );
+            c.runner_gas = GasNode::new_at_pressure(
+                c.runner_gas.volume,
+                c.runner_gas.area,
+                P_ATM,
+                620.0,
+            );
+        }
     }
 
     pub fn repair_and_reset(&mut self, ctrl: &mut SharedControls) {
@@ -1025,6 +1227,7 @@ impl EngineSim {
         self.filtered_torque_nm = 0.0;
         self.filtered_power_bhp = 0.0;
 
+        self.airbox_gas = GasNode::new(0.010, 0.018);
         let col_area = 0.0052;
         self.collectors = [
             GasNode::new(col_area * BANK_COLLECTOR_LEN_M[0], col_area),
@@ -1034,6 +1237,18 @@ impl EngineSim {
         for (i, c) in self.cylinders.iter_mut().enumerate() {
             *c = Cylinder::new(i, c.firing_offset_rad);
         }
+        let sr = self.sample_rate;
+        self.delay_filters = std::array::from_fn(|i| {
+            let bank = i / 5;
+            let ex_len = PRIMARY_BASE_LEN_M + PRIMARY_OFFSETS_M[i] + BANK_COLLECTOR_LEN_M[bank];
+            DelayFilter::new(ex_len / 320.0, ex_len / 343.0, sr)
+        });
+        self.synth_ch = [SynthChannel::new(sr), SynthChannel::new(sr)];
+        self.intake_synth = IntakeSynth::new(sr);
+        self.leveler = LevelingFilter::new(26000.0, 1.9, 1.0e-6);
+        self.starter_phase = 0.0;
+        self.cam_gear_phase = 0.0;
+        self.box_gear_phase = 0.0;
         self.sync_cylinders_kinematics();
     }
 
@@ -1115,32 +1330,43 @@ impl EngineSim {
             }
         }
 
-        const SUBSTEPS: usize = 2;
-        let dt = 1.0 / (self.sample_rate * SUBSTEPS as f64);
+        let rpm_now = (self.omega_rad_s * 60.0 / (2.0 * PI)).abs();
+        let substeps: usize = if rpm_now >= 12_000.0 { 3 } else { 2 };
+        let dt = 1.0 / (self.sample_rate * substeps as f64);
 
-        for _ in 0..SUBSTEPS {
+        for _ in 0..substeps {
             self.step_physics_substep(dt, ctrl);
         }
 
-        // Write gas-dynamic exhaust pulses into the 2 synthesizer channels (engine-sim writeToSynthesizer)
+        // Write gas-dynamic exhaust & intake pulses into synthesizer channels
         let attenuation = (self.omega_rad_s.abs() / 40.0).clamp(0.0, 1.0);
         let attenuation_3 = attenuation * attenuation * attenuation;
+        let throttle_load = self.effective_throttle.clamp(0.0, 1.0) as f32;
 
         let mut staging = [0.0_f32; 2];
+        let mut intake_sum = 0.0_f64;
         for i in 0..NUM_CYL {
             let bank = i / 5;
             let ex_len = PRIMARY_BASE_LEN_M + PRIMARY_OFFSETS_M[i] + BANK_COLLECTOR_LEN_M[bank];
             let runner = &self.cylinders[i].runner_gas;
-            let exhaust_flow = attenuation_3
-                * 1600.0
-                * ((runner.pressure_pa() - P_ATM)
-                    + 0.1 * runner.dynamic_pressure(1.0)
-                    + 0.1 * runner.dynamic_pressure(-1.0));
-            let delayed = self.delay_filters[i].fast_f(exhaust_flow as f32);
+            let dyn_p = if runner.momentum_x >= 0.0 {
+                runner.dynamic_pressure(1.0)
+            } else {
+                runner.dynamic_pressure(-1.0)
+            };
+            let exhaust_flow = attenuation_3 * 1600.0 * ((runner.pressure_pa() - P_ATM) + 0.1 * dyn_p);
+            let c_hot = runner.speed_of_sound().clamp(340.0, 760.0);
+            let target_delay = (ex_len / c_hot) * self.sample_rate;
+            let delayed = self.delay_filters[i].fast_f_var(exhaust_flow as f32, target_delay as f32);
             staging[bank] += SOUND_ATTENUATION[i]
                 * (0.008 * delayed / NUM_CYL as f32)
                 / (ex_len * ex_len) as f32;
+
+            let in_gas = &self.cylinders[i].intake_runner;
+            intake_sum += (in_gas.pressure_pa() - P_ATM) + 0.12 * in_gas.dynamic_pressure(1.0);
         }
+        let intake_open = 0.02 + 0.98 * throttle_load * throttle_load;
+        let intake_raw = ((intake_sum / NUM_CYL as f64) * attenuation_3) as f32 * intake_open;
 
         let sr_f32 = self.sample_rate as f32;
         let u_shared = 0.5 + 0.5 * self.fast_noise();
@@ -1149,15 +1375,18 @@ impl EngineSim {
         let w_shared0 = 0.75 * w0 + 0.25 * w1;
         let w_shared1 = 0.75 * w1 + 0.25 * w0;
 
-        let throttle_load = self.effective_throttle.clamp(0.0, 1.0) as f32;
         let v0 = self.synth_ch[0].process(staging[0], sr_f32, u_shared, w_shared0, throttle_load);
         let v1 = self.synth_ch[1].process(staging[1], sr_f32, u_shared, w_shared1, throttle_load);
+        let intake_sig = self.intake_synth.process(intake_raw, sr_f32) * 0.28;
 
-        let aa_l = self.out_antialias_l.fast_f(v0 * 0.78 + v1 * 0.22);
-        let aa_r = self.out_antialias_r.fast_f(v1 * 0.78 + v0 * 0.22);
+        let aa_l = self.out_antialias_l.fast_f(v0 * 0.62 + v1 * 0.38 + intake_sig);
+        let aa_r = self.out_antialias_r.fast_f(v1 * 0.62 + v0 * 0.38 + intake_sig);
 
-        let level_gain = self.leveler.update_gain(aa_l.abs().max(aa_r.abs()));
-        let norm_scale = (level_gain / 32768.0) * if ctrl.muted { 0.0 } else { ctrl.master_volume };
+        let level_gain = self.leveler.update_gain(aa_l, aa_r);
+        let load_dynamics = 0.62 + 0.52 * throttle_load;
+        let norm_scale = (level_gain / 32768.0)
+            * load_dynamics
+            * if ctrl.muted { 0.0 } else { ctrl.master_volume };
 
         // External pneumatic starter gun turbine sound
         let rpm = (self.omega_rad_s * 60.0 / (2.0 * PI)).max(0.0);
@@ -1170,8 +1399,34 @@ impl EngineSim {
             0.0
         };
 
-        let out_l = (aa_l * norm_scale + starter_snd).tanh();
-        let out_r = (aa_r * norm_scale + starter_snd).tanh();
+        // Subtle high-order straight-cut cam-drive & gearbox mesh whine
+        let mut gear_snd = 0.0_f32;
+        if rpm > 1200.0 && !ctrl.muted {
+            let hz_base = rpm / 60.0;
+            let cam_freq = hz_base * 18.0;
+            self.cam_gear_phase =
+                (self.cam_gear_phase + 2.0 * PI * cam_freq / self.sample_rate) % (2.0 * PI);
+            let cam_amp = (0.008 * (rpm / 19000.0).clamp(0.0, 1.0)) as f32;
+            gear_snd += (self.cam_gear_phase.sin() as f32) * cam_amp;
+
+            if matches!(
+                ctrl.bench_mode,
+                BenchMode::TrackManualGearbox | BenchMode::MonzaHotlapAuto
+            ) {
+                let gear_f = self.last_gear.clamp(1, 7) as f64;
+                let box_freq = hz_base * (22.0 + gear_f * 3.0);
+                self.box_gear_phase =
+                    (self.box_gear_phase + 2.0 * PI * box_freq / self.sample_rate) % (2.0 * PI);
+                let box_amp = (0.010
+                    * (0.25 + 0.75 * throttle_load as f64)
+                    * (rpm / 19000.0).clamp(0.0, 1.0)) as f32;
+                gear_snd += (self.box_gear_phase.sin() as f32) * box_amp;
+            }
+            gear_snd *= ctrl.master_volume;
+        }
+
+        let out_l = (aa_l * norm_scale + starter_snd + gear_snd).tanh();
+        let out_r = (aa_r * norm_scale + starter_snd + gear_snd).tanh();
 
         // Update oscilloscope trace (decimated 2:1)
         self.scope_decim = (self.scope_decim + 1) & 1;
@@ -1300,23 +1555,31 @@ impl EngineSim {
         let slew = (target_trumpet_m - self.trumpet_length_m).clamp(-0.25 * dt, 0.25 * dt);
         self.trumpet_length_m += slew;
 
-        // Helmholtz / Quarter-Wave Intake Ram Resonance Factor
-        // Total effective runner+trumpet acoustic length = 0.085 + trumpet_length_m
-        let l_eff = 0.085 + self.trumpet_length_m;
-        let round_trip_2 = 4.0 * l_eff / 348.0; // 2nd pressure wave reflection
-        let open_dur = (240.0 / 360.0) * (60.0 / rpm.max(2500.0));
+        // 5. Pressurized Ram-Air Airbox & Individual Throttle Body (ITB) Supply
+        let rho_atm = P_ATM / (R_AIR * T_ATM);
+        let p_ram_atm = P_ATM + 0.5 * rho_atm * self.car_speed_ms * self.car_speed_ms * 0.85;
+        let t_ram_atm = T_ATM + 0.5 * self.car_speed_ms * self.car_speed_ms / (gas_cv(T_ATM) + R_AIR);
+        self.airbox_gas.dissipate_excess_velocity();
+        self.airbox_gas.flow_to_boundary(dt, 0.018, p_ram_atm, t_ram_atm);
+        self.airbox_gas.dissipate_excess_velocity();
+        self.airbox_gas.update_velocity(dt, 0.55);
+        let p_airbox = self.airbox_gas.pressure_pa();
+        let t_airbox = self.airbox_gas.temp_k();
+
+        let tb_area = 0.00000018 + 0.00215 * self.effective_throttle.powf(2.0);
+        let runner_len = 0.085 + self.trumpet_length_m;
+        let open_dur = (270.0 / 360.0) * (60.0 / rpm.max(2500.0));
+        let c_in = self.airbox_gas.speed_of_sound();
+        let round_trip_2 = 4.0 * runner_len / c_in;
         let phase_err = ((open_dur - round_trip_2) / round_trip_2).abs();
-        let ram_boost = if rpm > 5000.0 {
-            1.0 + 0.30 * (-phase_err * phase_err * 7.5).exp() * ((rpm - 5000.0) / 14000.0).clamp(0.0, 1.0)
+        let wave_boost = if rpm > 5000.0 {
+            1.0 + 0.16
+                * (-phase_err * phase_err * 7.0).exp()
+                * ((rpm - 5000.0) / 14000.0).clamp(0.0, 1.0)
+                * self.effective_throttle
         } else {
             1.0
         };
-
-        // 5. Intake Plenum Pressure Dynamics
-        let throttle_area = 0.0000015 + 0.0135 * self.effective_throttle.powf(2.0);
-        let dm_plenum_in = orifice_mass_flow(P_ATM, T_ATM, self.plenum_pressure_pa, T_ATM, throttle_area);
-        // Plenum volume ~ 5.5 liters
-        let mut dm_plenum_out = 0.0;
 
         // 6. Pneumatic Valve Return Float Check
         let req_n2_bar = 30.0 + 115.0 * (rpm / 19000.0).powi(2);
@@ -1336,6 +1599,8 @@ impl EngineSim {
         let mut total_gas_torque = 0.0;
         let mut sum_intake_mass = 0.0;
         let mut heat_to_coolant = 0.0;
+        let mut sum_itb_pressure = 0.0;
+        let mut sum_runner_temp_k = 0.0;
 
         // Spark advance (deg BTDC): ramps from 14 deg at idle up to 28 deg MBT at 19k RPM + ECU offset
         let base_adv_deg = 14.0 + 14.0 * ((rpm - 4000.0) / 15000.0).clamp(0.0, 1.0);
@@ -1349,6 +1614,16 @@ impl EngineSim {
             let theta = wrap_720(self.crank_angle_rad - cyl.firing_offset_rad);
             let prev_theta = cyl.prev_local_angle;
             cyl.prev_local_angle = theta;
+
+            // Step individual ITB runner gas column
+            cyl.intake_runner.resize_open_volume(runner_len, p_airbox, t_airbox);
+            self.airbox_gas.flow_to_node(&mut cyl.intake_runner, dt, tb_area);
+            let p_in_run = cyl.intake_runner.pressure_pa();
+            if self.effective_throttle > 0.15 {
+                cyl.intake_runner.momentum_x += (p_airbox - p_in_run) * tb_area * dt * 0.45;
+            }
+            cyl.intake_runner.dissipate_excess_velocity();
+            cyl.intake_runner.update_velocity(dt, 0.55);
 
             let (x, dx_dtheta, _) = slider_crank(theta);
             cyl.piston_x = x;
@@ -1365,13 +1640,15 @@ impl EngineSim {
             let a_in = in_lift * 0.00235;
             let a_ex = ex_lift * 0.00175;
 
-            // Dynamic intake port pressure boosted by variable trumpet Helmholtz wave near IVC
-            let p_port_in = self.plenum_pressure_pa * ram_boost;
+            let p_in_static = cyl.intake_runner.pressure_pa();
+            sum_itb_pressure += p_in_static;
+            let p_port_in = (p_in_static + cyl.intake_runner.dynamic_pressure(1.0)) * wave_boost;
+            let t_port_in = cyl.intake_runner.temp_k();
             let p_runner = cyl.runner_gas.pressure_pa();
             let t_runner = cyl.runner_gas.temp_k();
 
             let mut dm_in = if a_in > 1e-7 {
-                orifice_mass_flow(p_port_in, T_ATM + 12.0, cyl.pressure_pa, cyl.temp_k, a_in) * dt
+                orifice_mass_flow(p_port_in, t_port_in, cyl.pressure_pa, cyl.temp_k, a_in) * dt
             } else {
                 0.0
             };
@@ -1383,7 +1660,8 @@ impl EngineSim {
 
             // Numerical safeguard near TDC overlap
             let max_step_mass = (cyl.air_mass * 0.25).max(2.0e-6);
-            dm_in = dm_in.clamp(-max_step_mass, max_step_mass * 1.8);
+            let max_in_avail = (cyl.intake_runner.n_mass * 0.30).min(max_step_mass * 1.8);
+            dm_in = dm_in.clamp(-max_step_mass, max_in_avail);
             dm_ex = dm_ex.clamp(-max_step_mass, max_step_mass * 1.8);
 
             let m_old_track = cyl.air_mass.max(1e-6);
@@ -1395,12 +1673,17 @@ impl EngineSim {
                 cyl.fresh_air_mass *= keep;
             }
             if dm_ex > 0.0 {
-                let keep = (1.0 - dm_ex / m_old_track).clamp(0.0, 1.0);
-                cyl.fresh_air_mass *= keep;
+                let ex_frac = (dm_ex / m_old_track).clamp(0.0, 1.0);
+                cyl.fresh_air_mass *= 1.0 - ex_frac;
+                if cyl.fuel_mass > 0.0 {
+                    let escaped = cyl.fuel_mass * (ex_frac * 0.5);
+                    cyl.fuel_mass = (cyl.fuel_mass - escaped).max(0.0);
+                    cyl.unburnt_fuel += escaped;
+                }
             }
             cyl.fresh_air_mass = cyl.fresh_air_mass.min(m_old_track + dm_in.max(0.0));
 
-            dm_plenum_out += dm_in / dt;
+            cyl.intake_runner.flow_to_cylinder_intake(dm_in, cyl.temp_k, dt);
 
             // Fuel injection during intake stroke (cut cleanly during shift/rev cut for click-free seamless shifts)
             if dm_in > 0.0 && ctrl.fuel_pump_on && !fuel_cut {
@@ -1421,20 +1704,29 @@ impl EngineSim {
                     cyl.spark_timer = 0.0025;
                     cyl.spark_cut_this_cycle = false;
 
+                    let residual_frac =
+                        (1.0 - cyl.fresh_air_mass / cyl.air_mass.max(1e-7)).clamp(0.0, 0.70);
+                    let lam = ctrl.lambda_target.clamp(0.72, 1.25);
+                    let afr_slow = 1.0 + 1.35 * (lam - 0.90).powi(2);
+                    let egr_slow = 1.0 + 0.85 * residual_frac;
+                    cyl.burn_dur_rad = (1.06 * afr_slow * egr_slow).clamp(0.95, 1.85);
+
                     let max_burn_fuel = cyl.fresh_air_mass / AFR_STOICH;
                     let burn_fuel = cyl.fuel_mass.min(max_burn_fuel * 1.04);
-                    let rich_bonus = if ctrl.lambda_target < 1.0 {
-                        1.0 + 0.05 * (1.0 - ctrl.lambda_target)
+                    let rich_bonus = if lam < 0.78 {
+                        1.0 + 0.05 * (1.0 - 0.78) - 0.30 * (0.78 - lam)
+                    } else if lam < 1.0 {
+                        1.0 + 0.05 * (1.0 - lam)
                     } else {
-                        1.0 - 0.35 * (ctrl.lambda_target - 1.0)
+                        1.0 - 0.35 * (lam - 1.0)
                     };
                     cyl.comb_energy_total =
-                        (burn_fuel * Q_LHV_FUEL * 0.85 * rich_bonus * rand_burn).max(0.0);
+                        (burn_fuel * Q_LHV_FUEL * 0.88 * rich_bonus * rand_burn).max(0.0);
                     cyl.fuel_mass = (cyl.fuel_mass - burn_fuel).max(0.0);
                     cyl.fresh_air_mass = (cyl.fresh_air_mass - burn_fuel * AFR_STOICH).max(0.0);
                     cyl.unburnt_fuel = 0.0;
 
-                    let high_load = self.plenum_pressure_pa > 78_000.0;
+                    let high_load = p_in_static > 78_000.0;
                     let knock_risk = (ctrl.spark_offset_deg > 7.5 && high_load)
                         || (ctrl.lambda_target > 1.08 && high_load)
                         || (self.coolant_temp_c > 118.0 && high_load);
@@ -1451,10 +1743,10 @@ impl EngineSim {
                 }
             }
 
-            // Wiebe heat release (~66 deg burn duration -> MFB50 around ~7 deg ATDC)
+            // Wiebe heat release (burn duration modulated by AFR and residual EGR dilution)
             let mut dq_comb = 0.0;
             if cyl.combusting {
-                let burn_dur = 1.15;
+                let burn_dur = cyl.burn_dur_rad;
                 let elapsed = wrap_720(theta - cyl.comb_start_rad);
                 if elapsed < burn_dur {
                     let frac = (elapsed / burn_dur).clamp(0.0, 1.0);
@@ -1470,12 +1762,12 @@ impl EngineSim {
                 }
             }
 
-            // 1st-Law Energy Balance
+            // 1st-Law Variable-cv Energy Balance
             let m_old = cyl.air_mass.max(1e-6);
             let m_new = (m_old + dm_in - dm_ex).max(1e-6);
 
-            let h_in_spec = GAMMA_AIR * CV_GAS * (if dm_in >= 0.0 { T_ATM + 12.0 } else { cyl.temp_k });
-            let h_ex_spec = GAMMA_AIR * CV_GAS * (if dm_ex >= 0.0 { cyl.temp_k } else { t_runner });
+            let h_in_spec = h_spec(if dm_in >= 0.0 { t_port_in } else { cyl.temp_k });
+            let h_ex_spec = h_spec(if dm_ex >= 0.0 { cyl.temp_k } else { t_runner });
 
             let area_wall = 2.0 * PISTON_AREA_M2 + PI * BORE_M * x;
             let h_conv = 120.0 + 11.0 * (rpm / 1000.0);
@@ -1483,13 +1775,13 @@ impl EngineSim {
             let dq_wall = h_conv * area_wall * (cyl.temp_k - t_wall) * dt;
             heat_to_coolant += dq_wall.max(0.0);
 
-            let u_old = m_old * CV_GAS * cyl.temp_k;
+            let u_old = m_old * u_spec(cyl.temp_k);
             let work = cyl.pressure_pa * dv;
             let u_new = u_old + dq_comb - dq_wall - work + dm_in * h_in_spec - dm_ex * h_ex_spec;
 
             cyl.air_mass = m_new;
-            cyl.temp_k = (u_new / (m_new * CV_GAS)).clamp(240.0, 3400.0);
-            cyl.pressure_pa = (m_new * R_AIR * cyl.temp_k / vol).clamp(12_000.0, 1.4e7);
+            cyl.temp_k = temp_from_u_spec(u_new / m_new);
+            cyl.pressure_pa = (m_new * R_AIR * cyl.temp_k / vol).clamp(12_000.0, 1.5e7);
 
             // Gas-dynamic runner & collector flow (ported from engine-sim CombustionChamber + ExhaustSystem)
             cyl.runner_gas.add_flow_from_cylinder(dm_ex, cyl.temp_k, dt);
@@ -1499,10 +1791,12 @@ impl EngineSim {
                 cyl.runner_gas.e_internal += d_burn * Q_LHV_FUEL * 0.08;
                 cyl.unburnt_fuel = (cyl.unburnt_fuel - d_burn).max(0.0);
             }
+            cyl.runner_gas.cool_to_ambient(dt, 0.075, 5.5, T_ATM);
             cyl.runner_gas.dissipate_excess_velocity();
             cyl.runner_gas.flow_to_node(&mut self.collectors[bank], dt, 0.0048);
             cyl.runner_gas.dissipate_excess_velocity();
             cyl.runner_gas.update_velocity(dt, 0.75);
+            sum_runner_temp_k += cyl.runner_gas.temp_k();
 
             if cyl.spark_timer > 0.0 {
                 cyl.spark_timer = (cyl.spark_timer - dt).max(0.0);
@@ -1521,18 +1815,14 @@ impl EngineSim {
         }
 
         for col in &mut self.collectors {
+            col.cool_to_ambient(dt, 0.16, 6.0, T_ATM);
             col.dissipate_excess_velocity();
             col.flow_to_atmosphere(dt, 0.022);
             col.dissipate_excess_velocity();
             col.update_velocity(dt, 0.85);
         }
 
-        // Update Plenum pressure (allow true high-vacuum down to 0.05 bar on idle/overrun)
-        let vol_plenum = 0.0055;
-        let dm_plenum_net = (dm_plenum_in - dm_plenum_out) * dt;
-        let rho_plenum = self.plenum_pressure_pa / (R_AIR * T_ATM);
-        let new_rho = (rho_plenum + dm_plenum_net / vol_plenum).clamp(0.04, 1.8);
-        self.plenum_pressure_pa = (new_rho * R_AIR * T_ATM).clamp(4_500.0, 130_000.0);
+        self.plenum_pressure_pa = (sum_itb_pressure / NUM_CYL as f64).clamp(4_500.0, 140_000.0);
 
         // 8. Mechanical Friction, Oil Viscosity & Authentic F1 Cold-Seize Tolerance Lock
         let min_temp = self.coolant_temp_c.min(self.oil_temp_c);
@@ -1645,10 +1935,9 @@ impl EngineSim {
         self.omega_rad_s = (self.omega_rad_s + (net_torque / eff_inertia) * dt).clamp(0.0, 2350.0);
         rpm = self.omega_rad_s * 60.0 / (2.0 * PI);
 
-        // 10. Thermal & Exhaust Gas Temperature (EGT) Simulation
+        // 10. Thermal & Gas-Derived Exhaust Gas Temperature (EGT) Simulation
         let heater_coolant = if ctrl.coolant_heater_on { 7.2 } else { 0.0 };
         let heater_oil = if ctrl.oil_heater_on { 7.0 } else { 0.0 };
-        let power_kw = (brake_engine_torque * self.omega_rad_s).max(0.0) * 0.001;
 
         // Test cell cooling loop regulates near 88C unless pushed hard continuously
         let radiator_cool = (self.coolant_temp_c - 86.0).max(0.0) * 0.14;
@@ -1664,12 +1953,8 @@ impl EngineSim {
         let d_oil = (oil_fric_heat + heater_oil * (1.0 - (self.oil_temp_c / 85.0).min(1.0)) * 2.2 - oil_cool) * dt;
         self.oil_temp_c = (self.oil_temp_c + d_oil).clamp(20.0, 145.0);
 
-        let target_egt = if ctrl.ignition_on && ctrl.fuel_pump_on && rpm > 1200.0 {
-            380.0 + (power_kw / 700.0) * 580.0 + (rpm / 19000.0) * 140.0
-        } else {
-            25.0
-        };
-        self.egt_c += (target_egt - self.egt_c) * 2.2 * dt;
+        let avg_egt_c = ((sum_runner_temp_k / NUM_CYL as f64) - 273.15).clamp(22.0, 1250.0);
+        self.egt_c += (avg_egt_c - self.egt_c) * (1.8 * dt).min(1.0);
 
         if self.knock_active_timer > 0.0 {
             self.knock_active_timer = (self.knock_active_timer - dt).max(0.0);
@@ -1877,7 +2162,43 @@ fn exhaust_lift_norm(theta: f64) -> f64 {
     s * s
 }
 
-/// Compressible isentropic orifice mass flow (kg/s) from upstream (p1, t1) to downstream (p2, t2)
+struct OrificeRow {
+    crit_pr: f64,
+    choked_const: f64,
+    smooth_ratio: [f64; 33],
+}
+
+struct OrificeLut {
+    rows: [OrificeRow; 5],
+}
+
+#[inline]
+fn orifice_lut() -> &'static OrificeLut {
+    static LUT: std::sync::OnceLock<OrificeLut> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| OrificeLut {
+        rows: std::array::from_fn(|i| {
+            let g = 1.22 + (i as f64) * 0.05;
+            let crit_pr = (2.0 / (g + 1.0)).powf(g / (g - 1.0));
+            let choked_const =
+                (g / R_AIR).sqrt() * (2.0 / (g + 1.0)).powf((g + 1.0) / (2.0 * (g - 1.0)));
+            let sub_const = ((2.0 * g) / (R_AIR * (g - 1.0))).sqrt();
+            let smooth_ratio = std::array::from_fn(|j| {
+                let u = (j as f64 / 32.0).min(0.99999);
+                let pr = crit_pr + u * (1.0 - crit_pr);
+                let p_inv_g = pr.powf(1.0 / g);
+                let sub_phi = sub_const * (p_inv_g * p_inv_g - pr * p_inv_g).max(0.0).sqrt();
+                (sub_phi / choked_const) / (1.0 - u).sqrt()
+            });
+            OrificeRow {
+                crit_pr,
+                choked_const,
+                smooth_ratio,
+            }
+        }),
+    })
+}
+
+/// Zero-powf compressible isentropic orifice mass flow (kg/s) from upstream (p1, t1) to downstream (p2, t2)
 #[inline]
 fn orifice_mass_flow(p1: f64, t1: f64, p2: f64, t2: f64, area: f64) -> f64 {
     if area <= 1e-9 || (p1 - p2).abs() < 1.0 {
@@ -1889,17 +2210,27 @@ fn orifice_mass_flow(p1: f64, t1: f64, p2: f64, t2: f64, area: f64) -> f64 {
         (p2, t2.max(200.0), p1, -1.0)
     };
     let pr = (p_dn / p_up).clamp(0.05, 1.0);
-    let g = GAMMA_AIR;
-    let crit_pr = (2.0 / (g + 1.0)).powf(g / (g - 1.0));
+    let g = gas_gamma(t_up);
+    let lut = orifice_lut();
+    let gf = ((g - 1.22) * 20.0).clamp(0.0, 3.9999);
+    let gi = gf as usize;
+    let gf_frac = gf - gi as f64;
+    let row0 = &lut.rows[gi];
+    let row1 = &lut.rows[gi + 1];
+    let crit_pr = row0.crit_pr + (row1.crit_pr - row0.crit_pr) * gf_frac;
+    let choked_const = row0.choked_const + (row1.choked_const - row0.choked_const) * gf_frac;
     let cd = 0.72;
     let flow = if pr <= crit_pr {
-        // Choked sonic flow
-        let choked_const = (g / R_AIR).sqrt() * (2.0 / (g + 1.0)).powf((g + 1.0) / (2.0 * (g - 1.0)));
         cd * area * p_up * choked_const / t_up.sqrt()
     } else {
-        let term = (pr.powf(2.0 / g) - pr.powf((g + 1.0) / g)).max(0.0);
-        let sub_const = ((2.0 * g) / (R_AIR * (g - 1.0))).sqrt();
-        cd * area * p_up * sub_const * term.sqrt() / t_up.sqrt()
+        let u = ((pr - crit_pr) / (1.0 - crit_pr)).clamp(0.0, 1.0);
+        let uf = (u * 32.0).clamp(0.0, 31.9999);
+        let uj = uf as usize;
+        let uf_frac = uf - uj as f64;
+        let r0 = row0.smooth_ratio[uj] + (row0.smooth_ratio[uj + 1] - row0.smooth_ratio[uj]) * uf_frac;
+        let r1 = row1.smooth_ratio[uj] + (row1.smooth_ratio[uj + 1] - row1.smooth_ratio[uj]) * uf_frac;
+        let ratio = r0 + (r1 - r0) * gf_frac;
+        cd * area * p_up * choked_const * ratio * (1.0 - u).max(0.0).sqrt() / t_up.sqrt()
     };
     sign * flow
 }
@@ -2184,6 +2515,174 @@ mod tests {
             max_delta < 0.35,
             "Expected click-free upshift audio delta < 0.35, got {:.3}",
             max_delta
+        );
+    }
+
+    #[test]
+    fn variable_gamma_energy_roundtrip_is_exact() {
+        assert!((gas_gamma(300.0) - 1.400).abs() < 0.005);
+        assert!((gas_gamma(2500.0) - 1.248).abs() < 0.005);
+        for &t in &[250.0, 500.0, 1200.0, 2600.0] {
+            let t_back = temp_from_u_spec(u_spec(t));
+            assert!(
+                (t_back - t).abs() < 1e-6,
+                "Expected exact energy roundtrip for {} K, got {} K",
+                t,
+                t_back
+            );
+        }
+        let mut node = GasNode::new(0.00205 * 0.220, 0.00205);
+        let p0 = node.pressure_pa();
+        let t0 = node.temp_k();
+        node.resize_open_volume(0.160, p0, t0);
+        assert!((node.pressure_pa() - p0).abs() < 5.0);
+        assert!((node.temp_k() - t0).abs() < 0.1);
+    }
+
+    #[test]
+    fn itb_ram_air_and_trumpet_length_affect_ve_and_power() {
+        let run_case = |car_speed_ms: f64, trumpet_mm: f64| {
+            let mut sim = EngineSim::new(48_000.0);
+            let mut ctrl = SharedControls::default();
+            sim.quick_start(&mut ctrl);
+            ctrl.bench_mode = BenchMode::DynoRpmHold;
+            ctrl.dyno_hold_rpm = 18_500.0;
+            ctrl.throttle = 1.0;
+            ctrl.trumpets_auto = false;
+            ctrl.manual_trumpet_mm = trumpet_mm;
+            sim.omega_rad_s = 18_500.0 * 2.0 * PI / 60.0;
+            sim.car_speed_ms = car_speed_ms;
+
+            for _ in 0..36_000 {
+                sim.step_sample(&mut ctrl);
+            }
+            let p_airbox = sim.airbox_gas.pressure_pa();
+            let snap = sim.snapshot(&ctrl);
+            (p_airbox, snap.ve_percent, snap.power_bhp)
+        };
+
+        let (p_static, ve_static, bhp_static) = run_case(0.0, 75.0);
+        let (p_ram, ve_ram, bhp_ram) = run_case(92.0, 75.0);
+        assert!(
+            p_ram > p_static + 2500.0,
+            "Expected ram-air airbox boost > 2.5 kPa, static={:.0} Pa ram={:.0} Pa",
+            p_static,
+            p_ram
+        );
+        assert!(
+            ve_ram > ve_static && bhp_ram > bhp_static + 10.0,
+            "Expected higher VE & BHP under ram air: static=({:.1}%, {:.1} BHP) ram=({:.1}%, {:.1} BHP)",
+            ve_static,
+            bhp_static,
+            ve_ram,
+            bhp_ram
+        );
+
+        let (_, ve_short, bhp_short) = run_case(0.0, 75.0);
+        let (_, ve_long, bhp_long) = run_case(0.0, 135.0);
+        assert!(
+            (ve_short - ve_long).abs() > 1.0 || (bhp_short - bhp_long).abs() > 8.0,
+            "Expected trumpet tuning change at 18.5k RPM: 75mm=({:.1}%, {:.1} BHP) 135mm=({:.1}%, {:.1} BHP)",
+            ve_short,
+            bhp_short,
+            ve_long,
+            bhp_long
+        );
+    }
+
+    #[test]
+    fn gas_derived_egt_responds_to_load_and_spark_retard() {
+        let mut sim = EngineSim::new(48_000.0);
+        let mut ctrl = SharedControls::default();
+        sim.quick_start(&mut ctrl);
+        for _ in 0..72_000 {
+            sim.step_sample(&mut ctrl);
+        }
+        let egt_idle = sim.snapshot(&ctrl).egt_c;
+        assert!(
+            egt_idle > 280.0 && egt_idle < 650.0,
+            "Expected realistic idle EGT (280..650 C), got {:.1} C",
+            egt_idle
+        );
+
+        let measure_wot_egt = |spark_offset_deg: f64| {
+            let mut s = EngineSim::new(48_000.0);
+            let mut c = SharedControls::default();
+            s.quick_start(&mut c);
+            c.bench_mode = BenchMode::DynoRpmHold;
+            c.dyno_hold_rpm = 19_000.0;
+            c.throttle = 1.0;
+            c.spark_offset_deg = spark_offset_deg;
+            s.omega_rad_s = 19_000.0 * 2.0 * PI / 60.0;
+            for _ in 0..96_000 {
+                s.step_sample(&mut c);
+            }
+            s.snapshot(&c).egt_c
+        };
+
+        let egt_mbt = measure_wot_egt(0.0);
+        let egt_retarded = measure_wot_egt(-10.0);
+        assert!(
+            egt_mbt > egt_idle + 150.0 && egt_mbt < 1200.0,
+            "Expected WOT EGT substantially hotter than idle: idle={:.1} C mbt={:.1} C",
+            egt_idle,
+            egt_mbt
+        );
+        assert!(
+            egt_retarded > egt_mbt + 15.0,
+            "Expected retarded ignition (-10 deg) to raise gas-derived EGT: mbt={:.1} C retarded={:.1} C",
+            egt_mbt,
+            egt_retarded
+        );
+    }
+
+    #[test]
+    fn audio_wot_has_stronger_presence_and_high_freq_energy_than_off_throttle() {
+        let collect_metrics = |throttle: f64| {
+            let mut sim = EngineSim::new(48_000.0);
+            let mut ctrl = SharedControls::default();
+            sim.quick_start(&mut ctrl);
+            ctrl.bench_mode = BenchMode::DynoRpmHold;
+            ctrl.dyno_hold_rpm = 16_000.0;
+            ctrl.throttle = throttle;
+            sim.omega_rad_s = 16_000.0 * 2.0 * PI / 60.0;
+
+            for _ in 0..12_000 {
+                sim.step_sample(&mut ctrl);
+            }
+
+            let mut rms_acc = 0.0_f64;
+            let mut hf_acc = 0.0_f64;
+            let mut prev = 0.0_f32;
+            let n = 24_000usize;
+            for idx in 0..n {
+                let (l, r) = sim.step_sample(&mut ctrl);
+                assert!(l.is_finite() && r.is_finite());
+                assert!(l.abs() <= 1.0 && r.abs() <= 1.0);
+                let mono = 0.5 * (l + r);
+                rms_acc += (mono as f64) * (mono as f64);
+                if idx > 0 {
+                    let diff = (mono - prev) as f64;
+                    hf_acc += diff * diff;
+                }
+                prev = mono;
+            }
+            ((rms_acc / n as f64).sqrt(), (hf_acc / (n - 1) as f64).sqrt())
+        };
+
+        let (rms_idle, hf_idle) = collect_metrics(0.0);
+        let (rms_wot, hf_wot) = collect_metrics(1.0);
+        assert!(
+            rms_wot > rms_idle * 1.10,
+            "Expected WOT RMS ({:.4}) > 1.10x off-throttle RMS ({:.4})",
+            rms_wot,
+            rms_idle
+        );
+        assert!(
+            hf_wot > hf_idle * 1.15,
+            "Expected WOT HF bite ({:.4}) > 1.15x off-throttle HF bite ({:.4})",
+            hf_wot,
+            hf_idle
         );
     }
 }
