@@ -56,6 +56,9 @@ pub struct FormulaApp {
     cam_pitch: f32,
     cam_zoom: f32,
     orbiting: bool,
+    track_cam_blend: f32,
+    wheel_angle_rad: f32,
+    track_scroll_m: f32,
 
     // Direct 3D / Slider Interaction State
     active_drag_part: EnginePart,
@@ -80,6 +83,9 @@ impl FormulaApp {
             cam_pitch: 0.34,
             cam_zoom: 1.0,
             orbiting: false,
+            track_cam_blend: 0.0,
+            wheel_angle_rad: 0.0,
+            track_scroll_m: 0.0,
             active_drag_part: EnginePart::None,
             last_hovered_part: EnginePart::None,
             holding_starter: false,
@@ -263,9 +269,21 @@ impl eframe::App for FormulaApp {
 
                     let scroll_y = i.raw_scroll_delta.y;
                     if scroll_y.abs() > 0.1 {
-                        self.cam_zoom = (self.cam_zoom * (1.0 + scroll_y * 0.0012)).clamp(0.55, 2.35);
+                        self.cam_zoom = (self.cam_zoom * (1.0 + scroll_y * 0.0012)).clamp(0.45, 3.20);
                     }
                 });
+
+                let dt = ctx.input(|i| i.unstable_dt).clamp(0.001, 0.05);
+                let target_blend = if ctrl.track_drag_enabled { 1.0 } else { 0.0 };
+                self.track_cam_blend += (target_blend - self.track_cam_blend) * (7.0 * dt).min(1.0);
+                if self.track_cam_blend < 0.002 && target_blend == 0.0 {
+                    self.track_cam_blend = 0.0;
+                } else if self.track_cam_blend > 0.998 && target_blend == 1.0 {
+                    self.track_cam_blend = 1.0;
+                }
+                let speed_ms = (snap.speed_kmh as f32 / 3.6).max(0.0);
+                self.wheel_angle_rad = (self.wheel_angle_rad + (speed_ms / 0.33) * dt) % (2.0 * PI);
+                self.track_scroll_m = (self.track_scroll_m + speed_ms * dt) % 1.0;
 
                 // 2. HUD LAYOUT RECTS
                 let throttle_h = (full_rect.height() * 0.44).clamp(240.0, 380.0);
@@ -287,11 +305,19 @@ impl eframe::App for FormulaApp {
                 };
 
                 // 3. BUILD & RENDER LOW-POLY 3D V10 (single-pass with cached hover highlight)
+                let cam_dist = 1.55 + self.track_cam_blend * 2.75;
+                let cam_target = [
+                    0.0,
+                    0.11 + self.track_cam_blend * 0.12,
+                    -0.58 * self.track_cam_blend,
+                ];
                 let cam = Camera3D::new(
                     arena_center,
                     arena_scale_base * self.cam_zoom,
                     self.cam_yaw,
                     self.cam_pitch,
+                    cam_dist,
+                    cam_target,
                 );
 
                 let active_highlight = if self.active_drag_part != EnginePart::None {
@@ -301,6 +327,15 @@ impl eframe::App for FormulaApp {
                 };
                 let mut scene = Scene3D::default();
                 let hits = build_v10_scene_3d(&cam, &mut scene, &snap, &ctrl, active_highlight);
+                if self.track_cam_blend > 0.01 {
+                    push_wireframe_f1_car(
+                        &cam,
+                        &mut scene,
+                        self.track_cam_blend,
+                        self.wheel_angle_rad,
+                        self.track_scroll_m,
+                    );
+                }
                 scene.render(&painter);
 
                 let hovered_part = hover_pos
@@ -451,7 +486,14 @@ struct Camera3D {
 }
 
 impl Camera3D {
-    fn new(origin_2d: Pos2, scale_px: f32, yaw: f32, pitch: f32) -> Self {
+    fn new(
+        origin_2d: Pos2,
+        scale_px: f32,
+        yaw: f32,
+        pitch: f32,
+        cam_dist: f32,
+        target: [f32; 3],
+    ) -> Self {
         let cy = yaw.cos();
         let sy = yaw.sin();
         let cp = pitch.cos();
@@ -464,8 +506,6 @@ impl Camera3D {
             fwd[2] * right[0] - fwd[0] * right[2],
             fwd[0] * right[1] - fwd[1] * right[0],
         ];
-        let cam_dist = 1.55;
-        let target = [0.0, 0.11, 0.0];
         let cam_pos = sub3(target, mul3(fwd, cam_dist));
 
         Self {
@@ -1005,46 +1045,48 @@ fn build_v10_scene_3d(
     let trumpet_len_m = (snap.trumpet_length_mm as f32) * 0.001;
     let min_temp = snap.coolant_temp_c.min(snap.oil_temp_c);
 
-    // 0. Test-Cell Mounting Stand & Ground Cradle
-    let stand_mat = Material::matte(Color32::from_rgb(20, 23, 30));
-    let leg_mat = Material::metal(Color32::from_rgb(38, 43, 54));
-    for &sx in &[-1.0_f32, 1.0_f32] {
-        scene.push_box_3d(
-            cam,
-            [sx * 0.155, -0.105, 0.0],
-            [1.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0],
-            [0.0, 0.0, 1.0],
-            0.014,
-            0.008,
-            z_rear + 0.06,
-            stand_mat,
-        );
-    }
-    for &z_bar in &[z_front - 0.02, z_rear + 0.02] {
-        scene.push_box_3d(
-            cam,
-            [0.0, -0.105, z_bar],
-            [1.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0],
-            [0.0, 0.0, 1.0],
-            0.165,
-            0.008,
-            0.014,
-            stand_mat,
-        );
+    // 0. Test-Cell Mounting Stand & Ground Cradle (hidden when mounted in the F1 car on track)
+    if !ctrl.track_drag_enabled {
+        let stand_mat = Material::matte(Color32::from_rgb(20, 23, 30));
+        let leg_mat = Material::metal(Color32::from_rgb(38, 43, 54));
         for &sx in &[-1.0_f32, 1.0_f32] {
             scene.push_box_3d(
                 cam,
-                [sx * 0.132, -0.056, z_bar],
-                norm3([1.0, 0.28 * sx, 0.0]),
-                norm3([-0.28 * sx, 1.0, 0.0]),
+                [sx * 0.155, -0.105, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
                 [0.0, 0.0, 1.0],
-                0.012,
-                0.048,
-                0.012,
-                leg_mat,
+                0.014,
+                0.008,
+                z_rear + 0.06,
+                stand_mat,
             );
+        }
+        for &z_bar in &[z_front - 0.02, z_rear + 0.02] {
+            scene.push_box_3d(
+                cam,
+                [0.0, -0.105, z_bar],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+                0.165,
+                0.008,
+                0.014,
+                stand_mat,
+            );
+            for &sx in &[-1.0_f32, 1.0_f32] {
+                scene.push_box_3d(
+                    cam,
+                    [sx * 0.132, -0.056, z_bar],
+                    norm3([1.0, 0.28 * sx, 0.0]),
+                    norm3([-0.28 * sx, 1.0, 0.0]),
+                    [0.0, 0.0, 1.0],
+                    0.012,
+                    0.048,
+                    0.012,
+                    leg_mat,
+                );
+            }
         }
     }
 
@@ -1724,6 +1766,414 @@ fn build_v10_scene_3d(
         starter_pos,
         front_pulley_pos,
         trumpet_pts,
+    }
+}
+
+fn push_loft_wireframe(
+    scene: &mut Scene3D,
+    cam: &Camera3D,
+    sections: &[Vec<[f32; 3]>],
+    closed: bool,
+    ring_stroke: Stroke,
+    long_stroke: Stroke,
+) {
+    for ring in sections {
+        let n = ring.len();
+        if n < 2 {
+            continue;
+        }
+        let segs = if closed { n } else { n - 1 };
+        for i in 0..segs {
+            scene.push_line_3d(cam, ring[i], ring[(i + 1) % n], ring_stroke);
+        }
+    }
+    for w in sections.windows(2) {
+        let a = &w[0];
+        let b = &w[1];
+        let n = a.len().min(b.len());
+        for i in 0..n {
+            scene.push_line_3d(cam, a[i], b[i], long_stroke);
+        }
+    }
+}
+
+fn push_wireframe_f1_car(
+    cam: &Camera3D,
+    scene: &mut Scene3D,
+    alpha: f32,
+    wheel_angle: f32,
+    track_scroll_m: f32,
+) {
+    let a = alpha.clamp(0.0, 1.0);
+    let s_bright = Stroke::new(
+        1.35_f32,
+        Color32::from_rgba_unmultiplied(64, 224, 255, (205.0 * a) as u8),
+    );
+    let s_mid = Stroke::new(
+        1.0_f32,
+        Color32::from_rgba_unmultiplied(36, 172, 240, (125.0 * a) as u8),
+    );
+    let s_mesh = Stroke::new(
+        0.8_f32,
+        Color32::from_rgba_unmultiplied(24, 128, 215, (68.0 * a) as u8),
+    );
+    let s_grid = Stroke::new(
+        0.8_f32,
+        Color32::from_rgba_unmultiplied(24, 118, 195, (42.0 * a) as u8),
+    );
+
+    let y_ground = -0.115_f32;
+    let y_floor = -0.085_f32;
+
+    // Helper for 8-point rounded fuselage cross-section (CW from bottom center)
+    let make_body_ring = |z: f32, y_bot: f32, y_top: f32, hw_bot: f32, hw_mid: f32, hw_top: f32| -> Vec<[f32; 3]> {
+        let y_lo = y_bot + (y_top - y_bot) * 0.24;
+        let y_mid = y_bot + (y_top - y_bot) * 0.62;
+        vec![
+            [0.0, y_bot, z],
+            [hw_bot, y_lo, z],
+            [hw_mid, y_mid, z],
+            [hw_top, y_top, z],
+            [0.0, y_top + 0.015, z],
+            [-hw_top, y_top, z],
+            [-hw_mid, y_mid, z],
+            [-hw_bot, y_lo, z],
+        ]
+    };
+
+    // 1. Nosecone & Forward Monocoque Tub (z = -2.84 .. -1.24)
+    let nose_sections = vec![
+        make_body_ring(-2.84, 0.01, 0.06, 0.025, 0.032, 0.020),
+        make_body_ring(-2.55, 0.03, 0.14, 0.055, 0.068, 0.048),
+        make_body_ring(-2.18, 0.04, 0.24, 0.092, 0.112, 0.084),
+        make_body_ring(-1.82, 0.01, 0.34, 0.135, 0.162, 0.128),
+        make_body_ring(-1.50, -0.04, 0.42, 0.185, 0.220, 0.175),
+        make_body_ring(-1.24, -0.07, 0.46, 0.215, 0.255, 0.215),
+    ];
+    push_loft_wireframe(scene, cam, &nose_sections, true, s_mid, s_mid);
+    // Dorsal nose ridge + keel highlight
+    for w in nose_sections.windows(2) {
+        scene.push_line_3d(cam, w[0][4], w[1][4], s_bright);
+        scene.push_line_3d(cam, w[0][0], w[1][0], s_mesh);
+    }
+
+    // 2. Open Cockpit Tub Sides + Coaming + Firewall (z = -1.24 .. -0.34)
+    let make_cockpit_u = |z: f32, hw_outer: f32, hw_inner: f32, y_rail: f32| -> Vec<[f32; 3]> {
+        vec![
+            [-hw_inner, y_rail, z],
+            [-hw_outer, y_rail - 0.02, z],
+            [-hw_outer * 0.92, -0.06, z],
+            [0.0, -0.075, z],
+            [hw_outer * 0.92, -0.06, z],
+            [hw_outer, y_rail - 0.02, z],
+            [hw_inner, y_rail, z],
+        ]
+    };
+    let cockpit_sections = vec![
+        make_cockpit_u(-1.24, 0.255, 0.145, 0.46),
+        make_cockpit_u(-0.98, 0.268, 0.178, 0.465),
+        make_cockpit_u(-0.72, 0.268, 0.180, 0.475),
+        make_cockpit_u(-0.48, 0.255, 0.160, 0.505),
+        make_cockpit_u(-0.34, 0.238, 0.130, 0.525),
+    ];
+    push_loft_wireframe(scene, cam, &cockpit_sections, false, s_mid, s_mid);
+    for ring in &cockpit_sections {
+        scene.push_line_3d(cam, ring[0], ring[1], s_bright);
+        scene.push_line_3d(cam, ring[5], ring[6], s_bright);
+    }
+    // Cockpit rim coaming + headrest arch + steering wheel ring
+    scene.push_line_3d(cam, [-0.145, 0.46, -1.24], [0.145, 0.46, -1.24], s_bright);
+    let wheel_c = [0.0_f32, 0.34, -1.04];
+    scene.push_line_3d(cam, [0.0, 0.26, -1.24], wheel_c, s_mid);
+    for k in 0..10 {
+        let a0 = (k as f32 / 10.0) * 2.0 * PI;
+        let a1 = ((k + 1) as f32 / 10.0) * 2.0 * PI;
+        let p0 = [wheel_c[0] + a0.cos() * 0.105, wheel_c[1] + a0.sin() * 0.075, wheel_c[2]];
+        let p1 = [wheel_c[0] + a1.cos() * 0.105, wheel_c[1] + a1.sin() * 0.075, wheel_c[2]];
+        scene.push_line_3d(cam, p0, p1, s_bright);
+    }
+
+    // 3. Overhead Airbox / Roll Hoop & Sweeping Engine Cover (z = -0.46 .. +1.00)
+    // Open inverted-U cowl ribs so the V10 trumpets inside remain clearly visible
+    let make_cowl_arch = |z: f32, hw_base: f32, hw_mid: f32, y_base: f32, y_peak: f32| -> Vec<[f32; 3]> {
+        let ym = y_base + (y_peak - y_base) * 0.56;
+        vec![
+            [-hw_base, y_base, z],
+            [-hw_mid, ym, z],
+            [-hw_mid * 0.42, y_peak - 0.04, z],
+            [0.0, y_peak, z],
+            [hw_mid * 0.42, y_peak - 0.04, z],
+            [hw_mid, ym, z],
+            [hw_base, y_base, z],
+        ]
+    };
+    let cover_sections = vec![
+        make_cowl_arch(-0.46, 0.22, 0.16, 0.52, 0.82),
+        make_cowl_arch(-0.22, 0.24, 0.165, 0.36, 0.78),
+        make_cowl_arch(0.06, 0.25, 0.155, 0.22, 0.68),
+        make_cowl_arch(0.36, 0.22, 0.120, 0.14, 0.52),
+        make_cowl_arch(0.68, 0.16, 0.082, 0.09, 0.34),
+        make_cowl_arch(1.00, 0.09, 0.045, 0.06, 0.18),
+    ];
+    push_loft_wireframe(scene, cam, &cover_sections, false, s_mesh, s_mid);
+    for w in cover_sections.windows(2) {
+        scene.push_line_3d(cam, w[0][3], w[1][3], s_bright);
+    }
+    // Inner Airbox Intake Oval Mouth at z = -0.46
+    let intake_c = [0.0_f32, 0.69, -0.46];
+    for k in 0..12 {
+        let a0 = (k as f32 / 12.0) * 2.0 * PI;
+        let a1 = ((k + 1) as f32 / 12.0) * 2.0 * PI;
+        let p0 = [intake_c[0] + a0.cos() * 0.095, intake_c[1] + a0.sin() * 0.085, intake_c[2]];
+        let p1 = [intake_c[0] + a1.cos() * 0.095, intake_c[1] + a1.sin() * 0.085, intake_c[2]];
+        scene.push_line_3d(cam, p0, p1, s_bright);
+    }
+
+    // 4. Sculpted Sidepods (Left & Right, Coke-bottle taper around V10) + Bargeboards
+    for &sx in &[-1.0_f32, 1.0_f32] {
+        let pod_ring = |z: f32, x_in: f32, x_out: f32, y_lo: f32, y_hi: f32| -> Vec<[f32; 3]> {
+            vec![
+                [sx * x_in, y_lo, z],
+                [sx * (x_out * 0.88), y_lo + 0.02, z],
+                [sx * x_out, y_lo + (y_hi - y_lo) * 0.55, z],
+                [sx * (x_out * 0.86), y_hi, z],
+                [sx * x_in, y_hi + 0.03, z],
+            ]
+        };
+        let pod_sections = vec![
+            pod_ring(-0.82, 0.25, 0.56, -0.02, 0.36),
+            pod_ring(-0.55, 0.25, 0.66, -0.05, 0.38),
+            pod_ring(-0.20, 0.24, 0.64, -0.06, 0.35),
+            pod_ring(0.15, 0.22, 0.54, -0.06, 0.29),
+            pod_ring(0.45, 0.16, 0.36, -0.05, 0.22),
+            pod_ring(0.68, 0.11, 0.20, -0.03, 0.15),
+        ];
+        push_loft_wireframe(scene, cam, &pod_sections, false, s_mesh, s_mid);
+        // Radiator intake mouth lip
+        for i in 0..4 {
+            scene.push_line_3d(cam, pod_sections[0][i], pod_sections[0][i + 1], s_bright);
+        }
+        scene.push_line_3d(cam, pod_sections[0][0], pod_sections[0][4], s_bright);
+        // Inner radiator core diag + outer shoulder highlight
+        scene.push_line_3d(cam, [sx * 0.28, 0.02, -0.76], [sx * 0.56, 0.33, -0.76], s_grid);
+        scene.push_line_3d(cam, [sx * 0.28, 0.33, -0.76], [sx * 0.56, 0.02, -0.76], s_grid);
+        for w in pod_sections.windows(2) {
+            scene.push_line_3d(cam, w[0][2], w[1][2], s_bright);
+        }
+
+        // Bargeboard vane ahead of sidepod (z = -1.14 .. -0.86)
+        let bb = [
+            [sx * 0.30, y_floor + 0.01, -1.14],
+            [sx * 0.44, y_floor + 0.01, -0.86],
+            [sx * 0.42, 0.22, -0.88],
+            [sx * 0.28, 0.16, -1.12],
+        ];
+        for i in 0..4 {
+            scene.push_line_3d(cam, bb[i], bb[(i + 1) % 4], s_mid);
+        }
+    }
+
+    // 5. Flat Floor, Reference Plank & 3-Channel Rear Diffuser (y = -0.085)
+    let floor_pts = [
+        [-0.64, y_floor, -0.95],
+        [0.64, y_floor, -0.95],
+        [0.66, y_floor, 0.28],
+        [0.48, y_floor, 0.72],
+        [0.48, y_floor, 1.16],
+        [-0.48, y_floor, 1.16],
+        [-0.48, y_floor, 0.72],
+        [-0.66, y_floor, 0.28],
+    ];
+    for i in 0..floor_pts.len() {
+        scene.push_line_3d(cam, floor_pts[i], floor_pts[(i + 1) % floor_pts.len()], s_mid);
+    }
+    // Subtle floor cross/longitudinal mesh
+    for &x_str in &[-0.40_f32, -0.20, 0.0, 0.20, 0.40] {
+        scene.push_line_3d(cam, [x_str, y_floor, -0.95], [x_str, y_floor, 1.16], s_grid);
+    }
+    for &z_str in &[-0.55_f32, -0.15, 0.25, 0.65] {
+        scene.push_line_3d(cam, [-0.58, y_floor, z_str], [0.58, y_floor, z_str], s_grid);
+    }
+    // Upturned rear diffuser strakes (z = +0.86 .. +1.18)
+    for &x_diff in &[-0.42_f32, -0.18, 0.18, 0.42] {
+        scene.push_line_3d(cam, [x_diff, y_floor, 0.86], [x_diff, 0.055, 1.18], s_bright);
+    }
+    scene.push_line_3d(cam, [-0.42, 0.055, 1.18], [0.42, 0.055, 1.18], s_bright);
+
+    // 6. Gearbox Casing & Rear Crash Structure (z = +0.35 .. +1.28 behind V10 clutch)
+    let gbx_sections = vec![
+        vec![
+            [-0.14, -0.05, 0.35],
+            [0.14, -0.05, 0.35],
+            [0.11, 0.13, 0.35],
+            [-0.11, 0.13, 0.35],
+        ],
+        vec![
+            [-0.11, -0.03, 0.88],
+            [0.11, -0.03, 0.88],
+            [0.08, 0.12, 0.88],
+            [-0.08, 0.12, 0.88],
+        ],
+        vec![
+            [-0.05, 0.00, 1.28],
+            [0.05, 0.00, 1.28],
+            [0.04, 0.08, 1.28],
+            [-0.04, 0.08, 1.28],
+        ],
+    ];
+    push_loft_wireframe(scene, cam, &gbx_sections, true, s_mid, s_mid);
+
+    // 7. Multi-Element Front Wing & Endplates (z = -2.76 .. -2.36, x = ±0.74)
+    let fw_x = 0.74_f32;
+    let draw_wing_span = |scene: &mut Scene3D, z0: f32, z1: f32, y0: f32, y1: f32, hw: f32, st: Stroke| {
+        scene.push_line_3d(cam, [-hw, y0, z0], [hw, y0, z0], st);
+        scene.push_line_3d(cam, [-hw, y1, z1], [hw, y1, z1], st);
+        for &xr in &[-hw, -hw * 0.5, 0.0, hw * 0.5, hw] {
+            scene.push_line_3d(cam, [xr, y0, z0], [xr, y1, z1], s_mesh);
+        }
+    };
+    draw_wing_span(scene, -2.76, -2.56, -0.045, -0.015, fw_x, s_bright);
+    draw_wing_span(scene, -2.54, -2.36, 0.005, 0.085, fw_x, s_mid);
+    for &sx in &[-1.0_f32, 1.0_f32] {
+        // Nose pillars
+        scene.push_line_3d(cam, [sx * 0.06, 0.03, -2.58], [sx * 0.08, -0.02, -2.58], s_bright);
+        scene.push_line_3d(cam, [sx * 0.08, 0.07, -2.44], [sx * 0.08, 0.00, -2.44], s_mid);
+        // Sculpted front wing endplates
+        let ep = [
+            [sx * fw_x, -0.05, -2.78],
+            [sx * fw_x, -0.05, -2.32],
+            [sx * fw_x, 0.16, -2.34],
+            [sx * fw_x, 0.04, -2.76],
+        ];
+        for i in 0..4 {
+            scene.push_line_3d(cam, ep[i], ep[(i + 1) % 4], s_bright);
+        }
+        scene.push_line_3d(cam, ep[0], ep[2], s_mesh);
+    }
+
+    // 8. Tall Dual-Plane Rear Wing, Beam Wing & Endplates (z = +1.08 .. +1.48)
+    let rw_x = 0.50_f32;
+    draw_wing_span(scene, 1.08, 1.24, 0.22, 0.26, rw_x * 0.88, s_mid);
+    draw_wing_span(scene, 1.12, 1.34, 0.62, 0.68, rw_x, s_bright);
+    draw_wing_span(scene, 1.32, 1.48, 0.70, 0.79, rw_x, s_bright);
+    // Central support swan-neck/pillar
+    scene.push_line_3d(cam, [0.0, 0.08, 1.22], [0.0, 0.64, 1.22], s_mid);
+    for &sx in &[-1.0_f32, 1.0_f32] {
+        let rep = [
+            [sx * rw_x, 0.18, 1.04],
+            [sx * rw_x, 0.18, 1.49],
+            [sx * rw_x, 0.79, 1.49],
+            [sx * rw_x, 0.79, 1.12],
+        ];
+        for i in 0..4 {
+            scene.push_line_3d(cam, rep[i], rep[(i + 1) % 4], s_bright);
+        }
+        scene.push_line_3d(cam, [sx * rw_x, 0.48, 1.08], [sx * rw_x, 0.48, 1.49], s_mesh);
+    }
+
+    // 9. 4 Rotating F1 Slick Wheels + Brakes + Double-Wishbone Suspension
+    let z_front_axle = -2.18_f32;
+    let z_rear_axle = 0.92_f32;
+    let y_axle = y_ground + 0.33; // matches WHEEL_RADIUS_M = 0.33
+    let track_x = 0.74_f32;
+
+    let draw_wheel = |scene: &mut Scene3D, cx: f32, cy: f32, cz: f32, width: f32, is_right: bool| {
+        let r_outer = 0.33_f32;
+        let r_sh = 0.305_f32;
+        let r_rim = 0.175_f32;
+        let r_brake = 0.132_f32;
+        let hw = width * 0.5;
+        let hw_sh = width * 0.42;
+        let segs = 18usize;
+        let x_rings = [cx - hw, cx - hw_sh, cx + hw_sh, cx + hw];
+        let r_rings = [r_sh, r_outer, r_outer, r_sh];
+
+        let mut rings: Vec<Vec<[f32; 3]>> = Vec::with_capacity(4);
+        for (&xr, &rr) in x_rings.iter().zip(r_rings.iter()) {
+            let mut pts = Vec::with_capacity(segs);
+            for k in 0..segs {
+                let th = wheel_angle + (k as f32 / segs as f32) * 2.0 * PI;
+                pts.push([xr, cy + th.sin() * rr, cz + th.cos() * rr]);
+            }
+            rings.push(pts);
+        }
+        // Coaxial tire sidewall + shoulder rings
+        for (idx, pts) in rings.iter().enumerate() {
+            let st = if idx == 1 || idx == 2 { s_mid } else { s_bright };
+            for k in 0..segs {
+                scene.push_line_3d(cam, pts[k], pts[(k + 1) % segs], st);
+            }
+        }
+        // Axial rotating tire ribs
+        for k in 0..segs {
+            scene.push_line_3d(cam, rings[0][k], rings[1][k], s_mesh);
+            scene.push_line_3d(cam, rings[1][k], rings[2][k], s_mid);
+            scene.push_line_3d(cam, rings[2][k], rings[3][k], s_mesh);
+        }
+
+        // Rim barrel & 10 rotating spokes (outer face)
+        let x_face = if is_right { cx + hw * 0.72 } else { cx - hw * 0.72 };
+        let x_in_rim = if is_right { cx - hw * 0.72 } else { cx + hw * 0.72 };
+        for k in 0..14 {
+            let th0 = wheel_angle + (k as f32 / 14.0) * 2.0 * PI;
+            let th1 = wheel_angle + ((k + 1) as f32 / 14.0) * 2.0 * PI;
+            let po0 = [x_face, cy + th0.sin() * r_rim, cz + th0.cos() * r_rim];
+            let po1 = [x_face, cy + th1.sin() * r_rim, cz + th1.cos() * r_rim];
+            let pi0 = [x_in_rim, cy + th0.sin() * r_rim, cz + th0.cos() * r_rim];
+            let pi1 = [x_in_rim, cy + th1.sin() * r_rim, cz + th1.cos() * r_rim];
+            scene.push_line_3d(cam, po0, po1, s_bright);
+            scene.push_line_3d(cam, pi0, pi1, s_mesh);
+        }
+        for k in 0..10 {
+            let th = wheel_angle + (k as f32 / 10.0) * 2.0 * PI;
+            let p_hub = [x_face, cy + th.sin() * 0.045, cz + th.cos() * 0.045];
+            let p_rim = [x_face, cy + th.sin() * r_rim, cz + th.cos() * r_rim];
+            scene.push_line_3d(cam, p_hub, p_rim, s_bright);
+        }
+        // Carbon brake rotor ring on inner upright side
+        let x_rotor = if is_right { cx - hw * 0.25 } else { cx + hw * 0.25 };
+        for k in 0..12 {
+            let th0 = wheel_angle + (k as f32 / 12.0) * 2.0 * PI;
+            let th1 = wheel_angle + ((k + 1) as f32 / 12.0) * 2.0 * PI;
+            let pr0 = [x_rotor, cy + th0.sin() * r_brake, cz + th0.cos() * r_brake];
+            let pr1 = [x_rotor, cy + th1.sin() * r_brake, cz + th1.cos() * r_brake];
+            scene.push_line_3d(cam, pr0, pr1, s_mesh);
+        }
+    };
+
+    for &sx in &[-1.0_f32, 1.0_f32] {
+        let is_right = sx > 0.0;
+        let wx = sx * track_x;
+        // Front wheel + double wishbone + pushrod
+        draw_wheel(scene, wx, y_axle, z_front_axle, 0.32, is_right);
+        let f_up_top = [wx - sx * 0.14, y_axle + 0.09, z_front_axle];
+        let f_up_bot = [wx - sx * 0.14, y_axle - 0.09, z_front_axle];
+        scene.push_line_3d(cam, [sx * 0.09, 0.23, z_front_axle - 0.18], f_up_top, s_bright);
+        scene.push_line_3d(cam, [sx * 0.11, 0.22, z_front_axle + 0.22], f_up_top, s_bright);
+        scene.push_line_3d(cam, [sx * 0.09, 0.06, z_front_axle - 0.22], f_up_bot, s_mid);
+        scene.push_line_3d(cam, [sx * 0.11, 0.06, z_front_axle + 0.22], f_up_bot, s_mid);
+        scene.push_line_3d(cam, f_up_bot, [sx * 0.09, 0.26, z_front_axle + 0.08], s_bright);
+
+        // Rear wheel + double wishbone + pull/pushrod to gearbox
+        draw_wheel(scene, wx, y_axle, z_rear_axle, 0.36, is_right);
+        let r_up_top = [wx - sx * 0.15, y_axle + 0.09, z_rear_axle];
+        let r_up_bot = [wx - sx * 0.15, y_axle - 0.09, z_rear_axle];
+        scene.push_line_3d(cam, [sx * 0.09, 0.12, z_rear_axle - 0.26], r_up_top, s_bright);
+        scene.push_line_3d(cam, [sx * 0.06, 0.10, z_rear_axle + 0.22], r_up_top, s_bright);
+        scene.push_line_3d(cam, [sx * 0.10, -0.02, z_rear_axle - 0.26], r_up_bot, s_mid);
+        scene.push_line_3d(cam, [sx * 0.07, -0.02, z_rear_axle + 0.22], r_up_bot, s_mid);
+        scene.push_line_3d(cam, r_up_top, [sx * 0.09, 0.02, z_rear_axle - 0.18], s_bright);
+    }
+
+    // 10. Subtle Scrolling Track Speed Lines at y_ground
+    for &xg in &[-1.35_f32, -0.90, 0.90, 1.35] {
+        scene.push_line_3d(cam, [xg, y_ground, -3.4], [xg, y_ground, 2.0], s_grid);
+    }
+    let mut z_tick = -3.4 + track_scroll_m;
+    while z_tick <= 2.0 {
+        scene.push_line_3d(cam, [-1.35, y_ground, z_tick], [-0.92, y_ground, z_tick], s_grid);
+        scene.push_line_3d(cam, [0.92, y_ground, z_tick], [1.35, y_ground, z_tick], s_grid);
+        z_tick += 1.0;
     }
 }
 
