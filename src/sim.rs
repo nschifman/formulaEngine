@@ -1451,11 +1451,15 @@ impl EngineSim {
             }
         }
 
-        // 2. Idle Air Control + Effective Throttle
-        if self.omega_rad_s > 150.0 && ctrl.ignition_on && ctrl.fuel_pump_on {
+        // 2. Idle Air Control, Overrun Fuel Cut-Off (DFCO) & Effective Throttle
+        if self.omega_rad_s > 150.0
+            && ctrl.ignition_on
+            && ctrl.fuel_pump_on
+            && rpm < ctrl.idle_rpm_target + 1500.0
+        {
             let err = (ctrl.idle_rpm_target - rpm) / 4000.0;
             self.idle_integral = (self.idle_integral + err * 0.14 * dt).clamp(0.015, 0.11);
-        } else {
+        } else if self.omega_rad_s <= 150.0 {
             self.idle_integral = 0.050;
         }
         let idle_cmd = if self.omega_rad_s > 100.0 {
@@ -1463,9 +1467,17 @@ impl EngineSim {
         } else {
             0.035
         };
-        self.effective_throttle = requested_throttle.max(idle_cmd);
+        let overrun_fuel_cut = requested_throttle < 0.015
+            && rpm > ctrl.idle_rpm_target + 1400.0
+            && self.blip_timer <= 0.0
+            && !ctrl.starter_active;
+        self.effective_throttle = if overrun_fuel_cut {
+            0.004
+        } else {
+            requested_throttle.max(idle_cmd)
+        };
 
-        // 3. Rev Limiter (hard ignition cut with subtle hysteresis)
+        // 3. Rev Limiter + Overrun DFCO (hard ignition/fuel cut on limiter or upshift)
         if rpm >= ctrl.rev_limit_rpm {
             self.rev_cut_timer = 0.022;
             self.rev_limiter_active = true;
@@ -1475,8 +1487,8 @@ impl EngineSim {
         } else {
             self.rev_limiter_active = false;
         }
-        let fuel_cut = self.rev_cut_timer > 0.0 || self.shift_cut_timer > 0.0;
-        let global_spark_cut = fuel_cut;
+        let fuel_cut = self.rev_cut_timer > 0.0 || self.shift_cut_timer > 0.0 || overrun_fuel_cut;
+        let global_spark_cut = self.rev_cut_timer > 0.0 || self.shift_cut_timer > 0.0;
         if global_spark_cut {
             self.post_cut_timer = 0.08;
         } else if self.post_cut_timer > 0.0 {
@@ -2634,6 +2646,77 @@ mod tests {
             "Expected WOT HF bite ({:.4}) > off-throttle HF bite ({:.4})",
             hf_wot,
             hf_idle
+        );
+    }
+
+    #[test]
+    fn quick_start_sets_all_rig_controls_and_stays_running() {
+        let mut sim = EngineSim::new(48_000.0);
+        let mut ctrl = SharedControls::default();
+        ctrl.quick_start_trigger = true;
+        sim.step_sample(&mut ctrl);
+
+        assert!(ctrl.coolant_heater_on);
+        assert!(ctrl.oil_heater_on);
+        assert!(ctrl.fuel_pump_on);
+        assert!(ctrl.ignition_on);
+        assert!(ctrl.n2_pressure_bar >= 150.0);
+
+        for _ in 0..72_000 {
+            sim.step_sample(&mut ctrl);
+        }
+        let snap = sim.snapshot(&ctrl);
+        assert!(snap.is_running, "Expected engine to stay running after 1-key quick start");
+        assert!(
+            snap.rpm > 3500.0 && snap.rpm < 4700.0,
+            "Expected idle 3500..4700 RPM, got {:.1}",
+            snap.rpm
+        );
+    }
+
+    #[test]
+    fn engine_braking_overrun_produces_negative_torque_and_slows_car() {
+        let mut sim = EngineSim::new(48_000.0);
+        let mut ctrl = SharedControls::default();
+        sim.quick_start(&mut ctrl);
+        ctrl.bench_mode = BenchMode::TrackManualGearbox;
+        ctrl.requested_gear = 3;
+        ctrl.throttle = 0.0;
+
+        // Spin car + engine cleanly at 13,500 RPM in 3rd gear, then coast off-throttle
+        let wheel_to_crank_3 = WHEEL_RADIUS_M / (GEAR_RATIOS[2] * FINAL_DRIVE);
+        sim.omega_rad_s = 13_500.0 * 2.0 * PI / 60.0;
+        sim.car_speed_ms = sim.omega_rad_s * wheel_to_crank_3;
+        let start_kmh = sim.car_speed_ms * 3.6;
+
+        for _ in 0..24_000 {
+            sim.step_sample(&mut ctrl);
+        }
+        let snap3 = sim.snapshot(&ctrl);
+        assert!(
+            snap3.torque_nm < -35.0,
+            "Expected negative overrun engine-braking torque < -35 Nm in 3rd gear, got {:.1} Nm",
+            snap3.torque_nm
+        );
+        assert!(
+            snap3.speed_kmh < start_kmh - 2.0,
+            "Expected car to decelerate under engine braking ({:.1} -> {:.1} km/h)",
+            start_kmh,
+            snap3.speed_kmh
+        );
+
+        // Downshift 3 -> 2 and verify stronger braking torque at higher RPM after blip settles
+        ctrl.requested_gear = 2;
+        for _ in 0..14_400 {
+            sim.step_sample(&mut ctrl);
+        }
+        let snap2 = sim.snapshot(&ctrl);
+        assert_eq!(snap2.gear, 2);
+        assert!(
+            snap2.torque_nm < snap3.torque_nm - 5.0,
+            "Expected stronger negative engine-braking torque in 2nd gear ({:.1} Nm vs 3rd {:.1} Nm)",
+            snap2.torque_nm,
+            snap3.torque_nm
         );
     }
 }

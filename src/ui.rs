@@ -59,6 +59,7 @@ pub struct FormulaApp {
 
     // Direct 3D / Slider Interaction State
     active_drag_part: EnginePart,
+    last_hovered_part: EnginePart,
     holding_starter: bool,
     dragging_throttle_bar: bool,
     last_crank_pointer_angle: Option<f32>,
@@ -80,6 +81,7 @@ impl FormulaApp {
             cam_zoom: 1.0,
             orbiting: false,
             active_drag_part: EnginePart::None,
+            last_hovered_part: EnginePart::None,
             holding_starter: false,
             dragging_throttle_bar: false,
             last_crank_pointer_angle: None,
@@ -127,7 +129,12 @@ impl FormulaApp {
         ctx.set_style(style);
     }
 
-    fn handle_keyboard(&mut self, ctx: &egui::Context, ctrl: &mut SharedControls) {
+    fn handle_keyboard(
+        &mut self,
+        ctx: &egui::Context,
+        ctrl: &mut SharedControls,
+        snap: &TelemetrySnapshot,
+    ) {
         let dt = ctx.input(|i| i.unstable_dt).clamp(0.001, 0.05) as f64;
         ctx.input(|i| {
             let space = i.key_down(egui::Key::Space);
@@ -157,9 +164,27 @@ impl FormulaApp {
                 }
             }
             if i.key_pressed(egui::Key::ArrowLeft) || i.key_pressed(egui::Key::Z) {
-                ctrl.requested_gear = ctrl.requested_gear.saturating_sub(1).max(1);
+                if matches!(
+                    ctrl.bench_mode,
+                    BenchMode::TrackManualGearbox | BenchMode::MonzaHotlapAuto
+                ) {
+                    if ctrl.requested_gear <= 1 && snap.speed_kmh < 25.0 {
+                        ctrl.bench_mode = BenchMode::FreeRev;
+                    } else {
+                        ctrl.requested_gear = ctrl.requested_gear.saturating_sub(1).max(1);
+                    }
+                }
+            }
+            if i.key_pressed(egui::Key::N) {
+                ctrl.bench_mode = BenchMode::FreeRev;
             }
             if i.key_pressed(egui::Key::Q) {
+                ctrl.coolant_heater_on = true;
+                ctrl.oil_heater_on = true;
+                ctrl.n2_pressure_bar = 165.0;
+                ctrl.fuel_pump_on = true;
+                ctrl.ignition_on = true;
+                ctrl.starter_active = false;
                 ctrl.quick_start_trigger = true;
             }
             if i.key_pressed(egui::Key::R) {
@@ -168,6 +193,15 @@ impl FormulaApp {
                 self.cam_zoom = 1.0;
             }
             if i.key_pressed(egui::Key::Escape) {
+                ctrl.coolant_heater_on = false;
+                ctrl.oil_heater_on = false;
+                ctrl.fuel_pump_on = false;
+                ctrl.ignition_on = false;
+                ctrl.starter_active = false;
+                ctrl.n2_pressure_bar = 0.0;
+                ctrl.throttle = 0.0;
+                ctrl.bench_mode = BenchMode::FreeRev;
+                ctrl.requested_gear = 1;
                 ctrl.reset_repair_trigger = true;
                 self.cam_yaw = -0.62;
                 self.cam_pitch = 0.34;
@@ -184,8 +218,10 @@ impl eframe::App for FormulaApp {
 
         let snap = { self.telemetry.lock().unwrap().clone() };
         let mut ctrl = { *self.controls.lock().unwrap() };
+        let orig_mode = ctrl.bench_mode;
+        let orig_gear = ctrl.requested_gear;
 
-        self.handle_keyboard(ctx, &mut ctrl);
+        self.handle_keyboard(ctx, &mut ctrl, &snap);
 
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(BG_CANVAS))
@@ -239,7 +275,7 @@ impl eframe::App for FormulaApp {
                     throttle_hit_rect.contains(p) || right_hud_rect.contains(p)
                 };
 
-                // 3. BUILD & RENDER LOW-POLY 3D V10 (first pass projects hit targets for hover highlights)
+                // 3. BUILD & RENDER LOW-POLY 3D V10 (single-pass with cached hover highlight)
                 let cam = Camera3D::new(
                     arena_center,
                     arena_scale_base * self.cam_zoom,
@@ -247,32 +283,20 @@ impl eframe::App for FormulaApp {
                     self.cam_pitch,
                 );
 
-                // Compute hover hit from last known target geometry during interaction after build:
-                // We build with tentative active_highlight, then interact cleanly below.
-                let mut scene = Scene3D::default();
-                let pre_highlight = if self.active_drag_part != EnginePart::None {
-                    self.active_drag_part
-                } else {
-                    EnginePart::None
-                };
-                let hits = build_v10_scene_3d(&cam, &mut scene, &snap, &ctrl, pre_highlight);
-
-                let hovered_part = hover_pos
-                    .filter(|p| !pos_over_hud(*p))
-                    .map(|p| hits.hit_test(p))
-                    .unwrap_or(EnginePart::None);
                 let active_highlight = if self.active_drag_part != EnginePart::None {
                     self.active_drag_part
                 } else {
-                    hovered_part
+                    self.last_hovered_part
                 };
-
-                // Re-shade cleanly if hovering an interactive 3D part so the part glows cleanly
-                if hovered_part != EnginePart::None && hovered_part != pre_highlight {
-                    scene.items.clear();
-                    let _ = build_v10_scene_3d(&cam, &mut scene, &snap, &ctrl, active_highlight);
-                }
+                let mut scene = Scene3D::default();
+                let hits = build_v10_scene_3d(&cam, &mut scene, &snap, &ctrl, active_highlight);
                 scene.render(&painter);
+
+                let hovered_part = hover_pos
+                    .filter(|p| !pos_over_hud(*p))
+                    .map(|p| hits.hit_test(p, self.cam_zoom))
+                    .unwrap_or(EnginePart::None);
+                self.last_hovered_part = hovered_part;
 
                 // 4. DIRECT 3D ENGINE INTERACTION LAYER
                 let engine_resp = ui.interact(
@@ -283,7 +307,7 @@ impl eframe::App for FormulaApp {
 
                 if engine_resp.drag_started_by(egui::PointerButton::Primary) {
                     if let Some(pos) = pointer_pos.filter(|p| !pos_over_hud(*p)) {
-                        let part = hits.hit_test(pos);
+                        let part = hits.hit_test(pos, self.cam_zoom);
                         self.active_drag_part = part;
                         if part == EnginePart::FlywheelHandCrank {
                             let d = pos - hits.front_pulley_pos;
@@ -326,7 +350,7 @@ impl eframe::App for FormulaApp {
 
                 if engine_resp.clicked() {
                     if let Some(pos) = pointer_pos.filter(|p| !pos_over_hud(*p)) {
-                        match hits.hit_test(pos) {
+                        match hits.hit_test(pos, self.cam_zoom) {
                             EnginePart::CylinderBlock => ctrl.set_preheat(!ctrl.preheat_on()),
                             EnginePart::PneumaticHeads => ctrl.toggle_pneumatics(),
                             EnginePart::SparkPlugs => ctrl.toggle_arm(),
@@ -340,7 +364,7 @@ impl eframe::App for FormulaApp {
                     && ctx.input(|i| i.pointer.primary_down())
                 {
                     if let Some(pos) = pointer_pos.filter(|p| !pos_over_hud(*p)) {
-                        if hits.hit_test(pos) == EnginePart::CrankHubStarter {
+                        if hits.hit_test(pos, self.cam_zoom) == EnginePart::CrankHubStarter {
                             self.holding_starter = true;
                             starter_down = true;
                         }
@@ -383,12 +407,25 @@ impl eframe::App for FormulaApp {
                 draw_footer_prompt(&painter, arena_center.x, full_rect.bottom() - 14.0, &snap, &ctrl, active_highlight);
             });
 
-        *self.controls.lock().unwrap() = ctrl;
+        let ui_changed_mode = ctrl.bench_mode != orig_mode;
+        let ui_changed_gear = ctrl.requested_gear != orig_gear;
+        {
+            let mut guard = self.controls.lock().unwrap();
+            let sim_mode = guard.bench_mode;
+            let sim_gear = guard.requested_gear;
+            *guard = ctrl;
+            if !ui_changed_mode {
+                guard.bench_mode = sim_mode;
+            }
+            if !ui_changed_gear {
+                guard.requested_gear = sim_gear;
+            }
+        }
     }
 }
 
 // ============================================================================
-// 3D CAMERA & ARTIFACT-FREE LOW-POLY RENDERER
+// 3D CAMERA & BLINN-PHONG BACKFACE-CULLED LOW-POLY RENDERER
 // ============================================================================
 
 struct Camera3D {
@@ -399,6 +436,7 @@ struct Camera3D {
     up: [f32; 3],
     fwd: [f32; 3],
     target: [f32; 3],
+    cam_pos: [f32; 3],
 }
 
 impl Camera3D {
@@ -415,15 +453,19 @@ impl Camera3D {
             fwd[2] * right[0] - fwd[0] * right[2],
             fwd[0] * right[1] - fwd[1] * right[0],
         ];
+        let cam_dist = 1.55;
+        let target = [0.0, 0.11, 0.0];
+        let cam_pos = sub3(target, mul3(fwd, cam_dist));
 
         Self {
             origin_2d,
             scale_px,
-            cam_dist: 1.55,
+            cam_dist,
             right,
             up,
             fwd,
-            target: [0.0, 0.13, 0.0],
+            target,
+            cam_pos,
         }
     }
 
@@ -471,6 +513,15 @@ fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
 }
 
 #[inline]
+fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[inline]
 fn norm3(a: [f32; 3]) -> [f32; 3] {
     let l = dot3(a, a).sqrt().max(1e-6);
     [a[0] / l, a[1] / l, a[2] / l]
@@ -487,19 +538,66 @@ fn tint_mix(a: Color32, b: Color32, t: f32) -> Color32 {
     )
 }
 
+#[derive(Clone, Copy)]
+struct Material {
+    base: Color32,
+    spec: f32,
+    shininess: f32,
+    double_sided: bool,
+}
+
+impl Material {
+    #[inline]
+    fn matte(base: Color32) -> Self {
+        Self { base, spec: 0.08, shininess: 12.0, double_sided: false }
+    }
+
+    #[inline]
+    fn metal(base: Color32) -> Self {
+        Self { base, spec: 0.34, shininess: 28.0, double_sided: false }
+    }
+
+    #[inline]
+    fn inconel(base: Color32) -> Self {
+        Self { base, spec: 0.28, shininess: 24.0, double_sided: false }
+    }
+
+    #[inline]
+    fn glass(base: Color32) -> Self {
+        Self { base, spec: 0.0, shininess: 8.0, double_sided: true }
+    }
+}
+
 #[inline]
-fn shade_color(base: Color32, normal: [f32; 3]) -> Color32 {
-    let key = norm3([-0.38, 0.86, -0.34]);
-    let rim = norm3([0.55, -0.30, 0.78]);
+fn shade_material(mat: Material, normal: [f32; 3], world_c: [f32; 3], cam_pos: [f32; 3]) -> Color32 {
     let n = norm3(normal);
-    let k = dot3(n, key).abs();
-    let r = dot3(n, rim).abs();
-    let gain = 0.50 + 0.44 * k + 0.14 * r;
+    let key = norm3([-0.42, 0.84, -0.34]);
+    let rim = norm3([0.55, 0.25, 0.80]);
+    let under = norm3([0.15, -0.92, -0.25]);
+
+    let (k, r, u, spec_l) = if mat.double_sided {
+        (dot3(n, key).abs(), dot3(n, rim).abs(), dot3(n, under).abs(), 0.0)
+    } else {
+        let k = dot3(n, key).max(0.0);
+        let r = dot3(n, rim).max(0.0);
+        let u = dot3(n, under).max(0.0);
+        let view = norm3(sub3(cam_pos, world_c));
+        let half_v = norm3(add3(key, view));
+        let sp = if mat.spec > 0.0 {
+            dot3(n, half_v).max(0.0).powf(mat.shininess) * mat.spec
+        } else {
+            0.0
+        };
+        (k, r, u, sp)
+    };
+
+    let gain = 0.34 + 0.56 * k + 0.16 * r + 0.08 * u;
+    let spec_px = 255.0 * spec_l;
     Color32::from_rgba_unmultiplied(
-        ((base.r() as f32 * gain).min(255.0)) as u8,
-        ((base.g() as f32 * gain).min(255.0)) as u8,
-        ((base.b() as f32 * gain).min(255.0)) as u8,
-        base.a(),
+        ((mat.base.r() as f32 * gain + spec_px).min(255.0)) as u8,
+        ((mat.base.g() as f32 * gain + spec_px).min(255.0)) as u8,
+        ((mat.base.b() as f32 * gain + spec_px + r * 8.0).min(255.0)) as u8,
+        mat.base.a(),
     )
 }
 
@@ -531,12 +629,28 @@ struct Scene3D {
 }
 
 impl Scene3D {
-    /// Push a strokeless, winding-normalized 3D convex polygon (eliminates epaint miter/feather spikes)
-    fn push_poly(&mut self, cam: &Camera3D, world_pts: &[[f32; 3]], fill: Color32, shade: bool) {
+    /// Push an oriented, backface-culled, strokeless 3D convex polygon
+    fn push_poly_oriented(
+        &mut self,
+        cam: &Camera3D,
+        world_pts: &[[f32; 3]],
+        out_normal: [f32; 3],
+        mat: Material,
+    ) {
         let n_verts = world_pts.len();
         if n_verts < 3 {
             return;
         }
+        let mut center = [0.0_f32; 3];
+        for &wp in world_pts {
+            center = add3(center, wp);
+        }
+        center = mul3(center, 1.0 / n_verts as f32);
+
+        if !mat.double_sided && dot3(out_normal, sub3(cam.cam_pos, center)) <= 0.0 {
+            return;
+        }
+
         let mut pts = Vec::with_capacity(n_verts);
         let mut depth_sum = 0.0_f32;
         for &wp in world_pts {
@@ -548,31 +662,24 @@ impl Scene3D {
             }
         }
 
-        // Signed 2D area & edge-length guard: cull near-collinear slivers and enforce CCW winding
+        // Signed 2D area guard: cull slivers and normalize CCW winding
         let mut area2 = 0.0_f32;
         for i in 0..n_verts {
             let a = pts[i];
             let b = pts[(i + 1) % n_verts];
             area2 += a.x * b.y - b.x * a.y;
         }
-        if area2.abs() < 2.2 {
+        if area2.abs() < 1.8 {
             return;
         }
         if area2 < 0.0 {
             pts.reverse();
         }
 
-        let final_fill = if shade {
-            let e1 = sub3(world_pts[1], world_pts[0]);
-            let e2 = sub3(world_pts[2], world_pts[0]);
-            let n = [
-                e1[1] * e2[2] - e1[2] * e2[1],
-                e1[2] * e2[0] - e1[0] * e2[2],
-                e1[0] * e2[1] - e1[1] * e2[0],
-            ];
-            shade_color(fill, n)
+        let final_fill = if mat.spec <= 0.0 && mat.double_sided {
+            mat.base
         } else {
-            fill
+            shade_material(mat, out_normal, center, cam.cam_pos)
         };
 
         self.items.push(DrawItem3D {
@@ -591,7 +698,7 @@ impl Scene3D {
         hx: f32,
         hy: f32,
         hz: f32,
-        fill: Color32,
+        mat: Material,
     ) {
         let vx = mul3(ax_x, hx);
         let vy = mul3(ax_y, hy);
@@ -606,16 +713,19 @@ impl Scene3D {
         let p111 = add3(add3(add3(center, vx), vy), vz);
         let p011 = add3(add3(sub3(center, vx), vy), vz);
 
+        let nx = norm3(ax_x);
+        let ny = norm3(ax_y);
+        let nz = norm3(ax_z);
         let faces = [
-            [p000, p100, p110, p010], // -z
-            [p001, p011, p111, p101], // +z
-            [p000, p010, p011, p001], // -x
-            [p100, p101, p111, p110], // +x
-            [p000, p001, p101, p100], // -y
-            [p010, p110, p111, p011], // +y
+            ([p000, p100, p110, p010], mul3(nz, -1.0)),
+            ([p001, p011, p111, p101], nz),
+            ([p000, p010, p011, p001], mul3(nx, -1.0)),
+            ([p100, p101, p111, p110], nx),
+            ([p000, p001, p101, p100], mul3(ny, -1.0)),
+            ([p010, p110, p111, p011], ny),
         ];
-        for f in &faces {
-            self.push_poly(cam, f, fill, true);
+        for (f, n) in &faces {
+            self.push_poly_oriented(cam, f, *n, mat);
         }
     }
 
@@ -659,10 +769,10 @@ impl Scene3D {
         center: [f32; 3],
         u_dir: [f32; 3],
         v_dir: [f32; 3],
+        out_normal: [f32; 3],
         radius: f32,
         segs: usize,
-        fill: Color32,
-        shade: bool,
+        mat: Material,
     ) {
         let mut pts = Vec::with_capacity(segs);
         for k in 0..segs {
@@ -672,7 +782,7 @@ impl Scene3D {
                 add3(mul3(u_dir, a.cos() * radius), mul3(v_dir, a.sin() * radius)),
             ));
         }
-        self.push_poly(cam, &pts, fill, shade);
+        self.push_poly_oriented(cam, &pts, out_normal, mat);
     }
 
     fn push_cylinder_3d(
@@ -685,26 +795,102 @@ impl Scene3D {
         r0: f32,
         r1: f32,
         segs: usize,
-        fill: Color32,
+        mat: Material,
         cap_ends: bool,
-        shade: bool,
     ) {
+        let axis_vec = sub3(p1, p0);
+        let h = dot3(axis_vec, axis_vec).sqrt().max(1e-5);
+        let w_dir = mul3(axis_vec, 1.0 / h);
+        let slope = (r0 - r1) / h;
+
         for k in 0..segs {
             let a0 = (k as f32 / segs as f32) * 2.0 * PI;
             let a1 = ((k + 1) as f32 / segs as f32) * 2.0 * PI;
             let n0 = add3(mul3(u_dir, a0.cos()), mul3(v_dir, a0.sin()));
             let n1 = add3(mul3(u_dir, a1.cos()), mul3(v_dir, a1.sin()));
+            let n_mid = norm3(add3(n0, n1));
+            let out_n = norm3(add3(n_mid, mul3(w_dir, slope)));
             let q = [
                 add3(p0, mul3(n0, r0)),
                 add3(p1, mul3(n0, r1)),
                 add3(p1, mul3(n1, r1)),
                 add3(p0, mul3(n1, r0)),
             ];
-            self.push_poly(cam, &q, fill, shade);
+            self.push_poly_oriented(cam, &q, out_n, mat);
         }
         if cap_ends {
-            self.push_disc_3d(cam, p0, u_dir, v_dir, r0, segs, fill, shade);
-            self.push_disc_3d(cam, p1, u_dir, v_dir, r1, segs, fill, shade);
+            self.push_disc_3d(cam, p0, u_dir, v_dir, mul3(w_dir, -1.0), r0, segs, mat);
+            self.push_disc_3d(cam, p1, u_dir, v_dir, w_dir, r1, segs, mat);
+        }
+    }
+
+    /// Curved 3D tubular chain with parallel-transport framing (for sculpted tubular headers)
+    fn push_tube_chain_3d(
+        &mut self,
+        cam: &Camera3D,
+        pts: &[[f32; 3]],
+        radii: &[f32],
+        segs: usize,
+        mat: Material,
+    ) {
+        let n_pts = pts.len();
+        if n_pts < 2 || radii.len() != n_pts {
+            return;
+        }
+        let mut tangents = Vec::with_capacity(n_pts);
+        for i in 0..n_pts {
+            let d = if i == 0 {
+                sub3(pts[1], pts[0])
+            } else if i + 1 == n_pts {
+                sub3(pts[n_pts - 1], pts[n_pts - 2])
+            } else {
+                sub3(pts[i + 1], pts[i - 1])
+            };
+            tangents.push(norm3(d));
+        }
+
+        let seed = if tangents[0][1].abs() < 0.85 {
+            [0.0, 1.0, 0.0]
+        } else {
+            [1.0, 0.0, 0.0]
+        };
+        let mut u_cur = norm3(sub3(seed, mul3(tangents[0], dot3(seed, tangents[0]))));
+        let mut v_cur = norm3(cross3(tangents[0], u_cur));
+
+        let mut rings: Vec<Vec<[f32; 3]>> = Vec::with_capacity(n_pts);
+        for i in 0..n_pts {
+            if i > 0 {
+                let t = tangents[i];
+                u_cur = norm3(sub3(u_cur, mul3(t, dot3(u_cur, t))));
+                v_cur = norm3(cross3(t, u_cur));
+            }
+            let r = radii[i];
+            let mut ring = Vec::with_capacity(segs);
+            for k in 0..segs {
+                let a = (k as f32 / segs as f32) * 2.0 * PI;
+                let off = add3(mul3(u_cur, a.cos() * r), mul3(v_cur, a.sin() * r));
+                ring.push(add3(pts[i], off));
+            }
+            rings.push(ring);
+        }
+
+        for i in 0..(n_pts - 1) {
+            let seg_vec = sub3(pts[i + 1], pts[i]);
+            let seg_len = dot3(seg_vec, seg_vec).sqrt().max(1e-5);
+            let seg_dir = mul3(seg_vec, 1.0 / seg_len);
+            let slope = (radii[i] - radii[i + 1]) / seg_len;
+            for k in 0..segs {
+                let k2 = (k + 1) % segs;
+                let p00 = rings[i][k];
+                let p01 = rings[i][k2];
+                let p10 = rings[i + 1][k];
+                let p11 = rings[i + 1][k2];
+                let mid0 = mul3(add3(p00, p01), 0.5);
+                let mid1 = mul3(add3(p10, p11), 0.5);
+                let radial = norm3(sub3(mul3(add3(mid0, mid1), 0.5), mul3(add3(pts[i], pts[i + 1]), 0.5)));
+                let out_n = norm3(add3(radial, mul3(seg_dir, slope)));
+                self.push_poly_oriented(cam, &[p00, p10, p11, p01], out_n, mat);
+            }
         }
     }
 
@@ -750,30 +936,31 @@ struct HitTargets3D {
 }
 
 impl HitTargets3D {
-    fn hit_test(&self, pos: Pos2) -> EnginePart {
-        if (pos - self.starter_pos).length() < 36.0 {
+    fn hit_test(&self, pos: Pos2, cam_zoom: f32) -> EnginePart {
+        let z = cam_zoom.clamp(0.65, 2.0);
+        if (pos - self.starter_pos).length() < 36.0 * z {
             return EnginePart::CrankHubStarter;
         }
-        if (pos - self.front_pulley_pos).length() < 38.0 {
+        if (pos - self.front_pulley_pos).length() < 38.0 * z {
             return EnginePart::FlywheelHandCrank;
         }
         for &p in &self.n2_pts {
-            if (pos - p).length() < 26.0 {
+            if (pos - p).length() < 26.0 * z {
                 return EnginePart::PneumaticHeads;
             }
         }
         for &p in &self.rail_pts {
-            if (pos - p).length() < 24.0 {
+            if (pos - p).length() < 24.0 * z {
                 return EnginePart::SparkPlugs;
             }
         }
         for &p in &self.trumpet_pts {
-            if (pos - p).length() < 26.0 {
+            if (pos - p).length() < 26.0 * z {
                 return EnginePart::IntakeTrumpets;
             }
         }
         for &p in &self.preheat_pts {
-            if (pos - p).length() < 30.0 {
+            if (pos - p).length() < 30.0 * z {
                 return EnginePart::CylinderBlock;
             }
         }
@@ -807,7 +994,52 @@ fn build_v10_scene_3d(
     let trumpet_len_m = (snap.trumpet_length_mm as f32) * 0.001;
     let min_temp = snap.coolant_temp_c.min(snap.oil_temp_c);
 
-    // 1. Cast Billet Dry-Sump Oil Pan & Lower Bedplate (segmented per bay for accurate Z-depth sorting)
+    // 0. Test-Cell Mounting Stand & Ground Cradle
+    let stand_mat = Material::matte(Color32::from_rgb(20, 23, 30));
+    let leg_mat = Material::metal(Color32::from_rgb(38, 43, 54));
+    for &sx in &[-1.0_f32, 1.0_f32] {
+        scene.push_box_3d(
+            cam,
+            [sx * 0.155, -0.105, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            0.014,
+            0.008,
+            z_rear + 0.06,
+            stand_mat,
+        );
+    }
+    for &z_bar in &[z_front - 0.02, z_rear + 0.02] {
+        scene.push_box_3d(
+            cam,
+            [0.0, -0.105, z_bar],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            0.165,
+            0.008,
+            0.014,
+            stand_mat,
+        );
+        for &sx in &[-1.0_f32, 1.0_f32] {
+            scene.push_box_3d(
+                cam,
+                [sx * 0.132, -0.056, z_bar],
+                norm3([1.0, 0.28 * sx, 0.0]),
+                norm3([-0.28 * sx, 1.0, 0.0]),
+                [0.0, 0.0, 1.0],
+                0.012,
+                0.048,
+                0.012,
+                leg_mat,
+            );
+        }
+    }
+
+    // 1. Finned Dry-Sump Oil Pan, Cooling Ribs & Flared Crankcase Bedplate
+    let sump_mat = Material::matte(Color32::from_rgb(26, 30, 39));
+    let rib_mat = Material::metal(Color32::from_rgb(42, 48, 60));
     for bay in 0..5 {
         let zb = (bay as f32 - 2.0) * throw_spacing;
         scene.push_box_3d(
@@ -819,24 +1051,58 @@ fn build_v10_scene_3d(
             0.132,
             0.018,
             bay_hz,
-            Color32::from_rgb(24, 28, 36),
+            sump_mat,
         );
-    }
-
-    // Front & Rear Timing Case Bulkhead Plates
-    for &z_plate in &[z_front, z_rear] {
         scene.push_box_3d(
             cam,
-            [0.0, 0.042, z_plate],
+            [0.0, -0.064, zb],
             [1.0, 0.0, 0.0],
             [0.0, 1.0, 0.0],
             [0.0, 0.0, 1.0],
-            0.125,
-            0.068,
-            0.010,
-            Color32::from_rgb(32, 37, 47),
+            0.095,
+            0.007,
+            bay_hz * 0.92,
+            sump_mat,
         );
     }
+    for &rx in &[-0.065_f32, 0.0, 0.065_f32] {
+        scene.push_box_3d(
+            cam,
+            [rx, -0.072, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            0.006,
+            0.005,
+            z_rear,
+            rib_mat,
+        );
+    }
+
+    // Front Timing Tower & Rear Bellhousing Bulkhead Plates
+    let bulkhead_mat = Material::matte(Color32::from_rgb(34, 40, 52));
+    scene.push_box_3d(
+        cam,
+        [0.0, 0.044, z_front],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        0.128,
+        0.070,
+        0.011,
+        bulkhead_mat,
+    );
+    scene.push_box_3d(
+        cam,
+        [0.0, 0.048, z_rear],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        0.138,
+        0.076,
+        0.013,
+        bulkhead_mat,
+    );
 
     // Main Crankshaft Core Journal
     scene.push_cylinder_3d(
@@ -847,10 +1113,9 @@ fn build_v10_scene_3d(
         [0.0, 1.0, 0.0],
         0.018,
         0.018,
-        10,
-        Color32::from_rgb(104, 114, 132),
+        12,
+        Material::metal(Color32::from_rgb(108, 118, 136)),
         false,
-        true,
     );
 
     // 2. Lower Block Thermal Pre-Heater Manifolds (Click Step 1)
@@ -864,9 +1129,10 @@ fn build_v10_scene_3d(
     if highlight == EnginePart::CylinderBlock {
         block_col = tint_mix(block_col, ACCENT_AMBER, 0.45);
     }
+    let block_mat = Material::metal(block_col);
     let mut preheat_pts = Vec::new();
     for &sx in &[-1.0_f32, 1.0_f32] {
-        let hx = sx * 0.145;
+        let hx = sx * 0.146;
         let hy = 0.036;
         for bay in 0..5 {
             let zb = (bay as f32 - 2.0) * throw_spacing;
@@ -876,10 +1142,10 @@ fn build_v10_scene_3d(
                 [1.0, 0.0, 0.0],
                 [0.0, 1.0, 0.0],
                 [0.0, 0.0, 1.0],
-                0.014,
-                0.016,
+                0.015,
+                0.017,
                 bay_hz,
-                block_col,
+                block_mat,
             );
             if let Some((p2, _, _)) = cam.project([hx, hy, zb]) {
                 preheat_pts.push(p2);
@@ -887,15 +1153,17 @@ fn build_v10_scene_3d(
         }
     }
 
-    // 3. Sculpted Bank Cylinder Head Castings + Pneumatic Cam Covers (Click Step 2)
+    // 3. Sculpted DOHC Twin-Cam Head Castings + Pneumatic Towers (Click Step 2)
     let mut pneu_col = if ctrl.n2_pressure_bar >= 100.0 {
         Color32::from_rgb(56, 112, 162)
     } else {
-        Color32::from_rgb(46, 53, 66)
+        Color32::from_rgb(48, 56, 70)
     };
     if highlight == EnginePart::PneumaticHeads {
         pneu_col = tint_mix(pneu_col, ACCENT_CYAN, 0.45);
     }
+    let pneu_mat = Material::metal(pneu_col);
+    let cam_housing_mat = Material::metal(tint_mix(pneu_col, Color32::from_rgb(28, 34, 44), 0.35));
     let mut n2_pts = Vec::new();
     for &bank_ang in &[-half_v, half_v] {
         let u_axis = [bank_ang.sin(), bank_ang.cos(), 0.0];
@@ -903,13 +1171,15 @@ fn build_v10_scene_3d(
         let u_z = [0.0, 0.0, 1.0];
 
         let in_sign = if bank_ang < 0.0 { 1.0 } else { -1.0 };
-        let valley_wall_base = add3(
-            mul3(u_axis, mid_dist),
-            mul3(u_perp, in_sign * bore * 0.56),
-        );
-        let cover_base = mul3(u_axis, head_dist + bore * 0.37);
+        let valley_wall_base = add3(mul3(u_axis, mid_dist), mul3(u_perp, in_sign * bore * 0.56));
+        let outer_skirt_base = add3(mul3(u_axis, cyl_bot_dist + 0.018), mul3(u_perp, -in_sign * bore * 0.56));
+        let cam_in_base = add3(mul3(u_axis, head_dist + bore * 0.38), mul3(u_perp, in_sign * bore * 0.25));
+        let cam_ex_base = add3(mul3(u_axis, head_dist + bore * 0.38), mul3(u_perp, -in_sign * bore * 0.25));
+        let cover_center = mul3(u_axis, head_dist + bore * 0.44);
+
         for bay in 0..5 {
             let zb = (bay as f32 - 2.0) * throw_spacing;
+            // Inner valley crankcase web + outer tapered deck skirt
             scene.push_box_3d(
                 cam,
                 [valley_wall_base[0], valley_wall_base[1], zb],
@@ -919,62 +1189,109 @@ fn build_v10_scene_3d(
                 0.010,
                 0.5 * (head_dist - cyl_bot_dist),
                 bay_hz,
-                Color32::from_rgb(30, 35, 44),
+                Material::matte(Color32::from_rgb(30, 35, 44)),
             );
             scene.push_box_3d(
                 cam,
-                [cover_base[0], cover_base[1], zb],
+                [outer_skirt_base[0], outer_skirt_base[1], zb],
                 u_perp,
                 u_axis,
                 u_z,
-                bore * 0.48,
-                0.016,
-                bay_hz,
-                pneu_col,
+                0.008,
+                0.022,
+                bay_hz * 0.92,
+                rib_mat,
             );
-            if let Some((p2, _, _)) = cam.project([cover_base[0], cover_base[1], zb]) {
+            // Twin DOHC cam lobes housings (intake & exhaust camshafts)
+            scene.push_box_3d(
+                cam,
+                [cam_in_base[0], cam_in_base[1], zb],
+                u_perp,
+                u_axis,
+                u_z,
+                bore * 0.18,
+                0.018,
+                bay_hz,
+                cam_housing_mat,
+            );
+            scene.push_box_3d(
+                cam,
+                [cam_ex_base[0], cam_ex_base[1], zb],
+                u_perp,
+                u_axis,
+                u_z,
+                bore * 0.18,
+                0.018,
+                bay_hz,
+                pneu_mat,
+            );
+            // Twin pneumatic valve-spring actuator domes per bay
+            for &dz_t in &[-bore * 0.16, bore * 0.16] {
+                let tw0 = add3([cam_ex_base[0], cam_ex_base[1], zb + dz_t], mul3(u_axis, 0.016));
+                let tw1 = add3(tw0, mul3(u_axis, 0.013));
+                scene.push_cylinder_3d(cam, tw0, tw1, u_perp, u_z, 0.011, 0.009, 8, pneu_mat, true);
+            }
+            if let Some((p2, _, _)) = cam.project([cover_center[0], cover_center[1], zb]) {
                 n2_pts.push(p2);
             }
         }
     }
 
-    // 4. Longitudinal 5-into-1 Collector Manifolds & Rear Tails
+    // Carbon V-Valley Airbox Baseplate & Seals
+    let carbon_mat = Material::matte(Color32::from_rgb(20, 23, 29));
+    scene.push_box_3d(
+        cam,
+        [0.0, head_dist * 0.98, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        0.088,
+        0.007,
+        z_rear - 0.01,
+        carbon_mat,
+    );
+
+    // 4. Longitudinal 5-into-1 Collector Manifolds & Slash-Cut Rear Tails
     let ex_col = header_glow_color(snap.egt_c);
+    let ex_mat = Material::inconel(ex_col);
     let col_z_a = z_front + 0.04;
     let col_z_b = z_rear + 0.04;
     for &sx in &[-1.0_f32, 1.0_f32] {
-        let col_x = sx * 0.258;
-        let col_y = 0.128;
+        let col_x = sx * 0.270;
+        let col_y = 0.118;
         scene.push_cylinder_3d(
             cam,
             [col_x, col_y, col_z_a],
             [col_x, col_y, col_z_b],
             [1.0, 0.0, 0.0],
             [0.0, 1.0, 0.0],
-            0.019,
-            0.026,
-            10,
-            ex_col,
-            false,
+            0.018,
+            0.027,
+            12,
+            ex_mat,
             true,
         );
         scene.push_cylinder_3d(
             cam,
             [col_x, col_y, col_z_b],
-            [col_x * 0.96, col_y - 0.010, col_z_b + 0.135],
+            [col_x * 0.95, col_y + 0.008, col_z_b + 0.145],
             [1.0, 0.0, 0.0],
             [0.0, 1.0, 0.0],
-            0.026,
-            0.029,
+            0.027,
+            0.031,
             12,
-            ex_col,
+            ex_mat,
             false,
-            true,
         );
     }
 
-    // 5. All 10 Cylinders, Pistons, Crank Throws, Conrods, Valves, Trumpets & Primary Headers
+    // 5. All 10 Cylinders, Pistons, Double-Cheek Crank Throws, H-Beam Conrods, Valves, Trumpets & Curved Headers
     let mut trumpet_pts = Vec::new();
+    let piston_mat = Material::metal(Color32::from_rgb(176, 184, 200));
+    let ring_mat = Material::matte(Color32::from_rgb(44, 48, 56));
+    let conrod_mat = Material::metal(Color32::from_rgb(142, 152, 170));
+    let web_mat = Material::metal(Color32::from_rgb(58, 65, 78));
+
     for throw_idx in 0..5 {
         let zt = (throw_idx as f32 - 2.0) * throw_spacing;
         let cyl_l_idx = throw_idx;
@@ -985,40 +1302,40 @@ fn build_v10_scene_3d(
         let pin_perp = [pin_angle.cos(), -pin_angle.sin(), 0.0];
         let pin_pos = [pin_dir[0] * r_crank, pin_dir[1] * r_crank, zt];
 
-        // True 3D Counterweight Web (cylindrical sector opposite crankpin — never billboarded!)
-        let cw_c = [-pin_dir[0] * r_crank * 0.55, -pin_dir[1] * r_crank * 0.55, zt];
-        scene.push_box_3d(
-            cam,
-            cw_c,
-            pin_perp,
-            pin_dir,
-            [0.0, 0.0, 1.0],
-            r_crank * 1.15,
-            r_crank * 0.95,
-            0.011,
-            Color32::from_rgb(54, 60, 72),
-        );
-        scene.push_rod(cam, [0.0, 0.0, zt], pin_pos, 0.009, Color32::from_rgb(138, 148, 165));
+        // Double-Cheek Counterweight Webs + Machined Crankpin Journal
+        let cw_c_base = [-pin_dir[0] * r_crank * 0.56, -pin_dir[1] * r_crank * 0.56];
+        for &cz in &[zt - 0.024, zt + 0.024] {
+            scene.push_box_3d(
+                cam,
+                [cw_c_base[0], cw_c_base[1], cz],
+                pin_perp,
+                pin_dir,
+                [0.0, 0.0, 1.0],
+                r_crank * 1.18,
+                r_crank * 0.96,
+                0.0055,
+                web_mat,
+            );
+        }
         scene.push_cylinder_3d(
             cam,
-            [pin_pos[0], pin_pos[1], zt - 0.018],
-            [pin_pos[0], pin_pos[1], zt + 0.018],
+            [pin_pos[0], pin_pos[1], zt - 0.022],
+            [pin_pos[0], pin_pos[1], zt + 0.022],
             [1.0, 0.0, 0.0],
             [0.0, 1.0, 0.0],
-            0.0085,
-            0.0085,
-            8,
-            ACCENT_AMBER,
-            true,
+            0.0095,
+            0.0095,
+            10,
+            Material::metal(ACCENT_AMBER),
             true,
         );
 
         for &(cyl_idx, bank_ang, ex_bank_x) in &[
-            (cyl_l_idx, -half_v, -0.258_f32),
-            (cyl_r_idx, half_v, 0.258_f32),
+            (cyl_l_idx, -half_v, -0.270_f32),
+            (cyl_r_idx, half_v, 0.270_f32),
         ] {
             let cyl = &snap.cylinders[cyl_idx];
-            let z_cyl = zt + if bank_ang < 0.0 { -0.012 } else { 0.012 };
+            let z_cyl = zt + if bank_ang < 0.0 { -0.011 } else { 0.011 };
             let u_axis = [bank_ang.sin(), bank_ang.cos(), 0.0];
             let u_perp = [bank_ang.cos(), -bank_ang.sin(), 0.0];
             let u_z = [0.0, 0.0, 1.0];
@@ -1030,29 +1347,74 @@ fn build_v10_scene_3d(
             let wrist_dist = proj + (l_rod * l_rod - perp * perp).max(0.0001).sqrt();
             let wrist_pos = add3([0.0, 0.0, z_cyl], mul3(u_axis, wrist_dist));
 
-            // Titanium Conrod
-            scene.push_rod(
+            // 3D H-Beam Titanium Conrod + Big-End Cap
+            let pin_cyl = [pin_pos[0], pin_pos[1], z_cyl];
+            let rod_vec = sub3(wrist_pos, pin_cyl);
+            let rod_len = dot3(rod_vec, rod_vec).sqrt().max(1e-4);
+            let rod_dir = mul3(rod_vec, 1.0 / rod_len);
+            let rod_perp = norm3(cross3(rod_dir, u_z));
+            let rod_mid = mul3(add3(pin_cyl, wrist_pos), 0.5);
+            scene.push_box_3d(
                 cam,
-                [pin_pos[0], pin_pos[1], z_cyl],
-                wrist_pos,
+                rod_mid,
+                rod_perp,
+                rod_dir,
+                u_z,
                 0.0068,
-                Color32::from_rgb(144, 154, 170),
+                rod_len * 0.44,
+                0.0046,
+                conrod_mat,
+            );
+            scene.push_cylinder_3d(
+                cam,
+                sub3(pin_cyl, [0.0, 0.0, 0.006]),
+                add3(pin_cyl, [0.0, 0.0, 0.006]),
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                0.0135,
+                0.0135,
+                10,
+                conrod_mat,
+                true,
             );
 
-            // Low-Poly 12-Facet Forged Piston
+            // Low-Poly 14-Facet Forged Piston + Dual Compression Ring Lands
             let crown_dist = wrist_dist + crown_offset;
             let skirt_dist = wrist_dist - piston_h * 0.45;
             scene.push_cylinder_3d(
                 cam,
                 add3([0.0, 0.0, z_cyl], mul3(u_axis, skirt_dist)),
-                add3([0.0, 0.0, z_cyl], mul3(u_axis, crown_dist)),
+                add3([0.0, 0.0, z_cyl], mul3(u_axis, crown_dist - 0.0045)),
+                u_perp,
+                u_z,
+                bore * 0.44,
+                bore * 0.44,
+                14,
+                piston_mat,
+                true,
+            );
+            scene.push_cylinder_3d(
+                cam,
+                add3([0.0, 0.0, z_cyl], mul3(u_axis, crown_dist - 0.0045)),
+                add3([0.0, 0.0, z_cyl], mul3(u_axis, crown_dist - 0.0022)),
                 u_perp,
                 u_z,
                 bore * 0.45,
                 bore * 0.45,
-                12,
-                Color32::from_rgb(172, 180, 196),
-                true,
+                14,
+                ring_mat,
+                false,
+            );
+            scene.push_cylinder_3d(
+                cam,
+                add3([0.0, 0.0, z_cyl], mul3(u_axis, crown_dist - 0.0022)),
+                add3([0.0, 0.0, z_cyl], mul3(u_axis, crown_dist)),
+                u_perp,
+                u_z,
+                bore * 0.445,
+                bore * 0.445,
+                14,
+                piston_mat,
                 true,
             );
 
@@ -1068,23 +1430,23 @@ fn build_v10_scene_3d(
                     bore * 0.43,
                     bore * 0.43,
                     12,
-                    g_col,
-                    false,
+                    Material::glass(g_col),
                     false,
                 );
             }
 
-            // Cutaway Translucent Cylinder Sleeve (2 axial bands for clean depth sorting around pistons)
+            // Cutaway Translucent Cylinder Sleeve (2 axial bands for clean depth sorting)
             let sleeve_col = if highlight == EnginePart::CylinderBlock {
                 Color32::from_rgba_unmultiplied(210, 148, 68, 52)
             } else {
-                Color32::from_rgba_unmultiplied(62, 74, 94, 34)
+                Color32::from_rgba_unmultiplied(68, 82, 104, 34)
             };
+            let sleeve_mat = Material::glass(sleeve_col);
             let sleeve_c0 = add3([0.0, 0.0, z_cyl], mul3(u_axis, cyl_bot_dist));
             let sleeve_mid = add3([0.0, 0.0, z_cyl], mul3(u_axis, mid_dist));
             let sleeve_c1 = add3([0.0, 0.0, z_cyl], mul3(u_axis, head_dist));
-            scene.push_cylinder_3d(cam, sleeve_c0, sleeve_mid, u_perp, u_z, bore * 0.49, bore * 0.49, 12, sleeve_col, false, false);
-            scene.push_cylinder_3d(cam, sleeve_mid, sleeve_c1, u_perp, u_z, bore * 0.49, bore * 0.49, 12, sleeve_col, false, false);
+            scene.push_cylinder_3d(cam, sleeve_c0, sleeve_mid, u_perp, u_z, bore * 0.49, bore * 0.49, 12, sleeve_mat, false);
+            scene.push_cylinder_3d(cam, sleeve_mid, sleeve_c1, u_perp, u_z, bore * 0.49, bore * 0.49, 12, sleeve_mat, false);
 
             let head_c = add3([0.0, 0.0, z_cyl], mul3(u_axis, head_dist));
             let block_mid = add3([0.0, 0.0, z_cyl], mul3(u_axis, mid_dist));
@@ -1092,7 +1454,7 @@ fn build_v10_scene_3d(
                 preheat_pts.push(p2);
             }
 
-            // Valves (2 intake + 2 exhaust)
+            // Valves (2 intake + 2 exhaust stems AND 3D circular valve heads)
             let in_sign = if bank_ang < 0.0 { 1.0 } else { -1.0 };
             let ex_sign = -in_sign;
             let in_port = add3(head_c, mul3(u_perp, in_sign * bore * 0.22));
@@ -1100,14 +1462,18 @@ fn build_v10_scene_3d(
 
             let in_travel = (cyl.intake_lift_norm as f32) * (bore * 0.14);
             let ex_travel = (cyl.exhaust_lift_norm as f32) * (bore * 0.14);
+            let valve_in_mat = Material::metal(Color32::from_rgb(130, 200, 245));
+            let valve_ex_mat = Material::metal(Color32::from_rgb(240, 140, 95));
             for &vz in &[-bore * 0.16, bore * 0.16] {
                 let seat_in = add3(add3(in_port, [0.0, 0.0, vz]), mul3(u_axis, -in_travel));
-                let stem_in = add3(seat_in, mul3(u_axis, bore * 0.30));
-                scene.push_rod(cam, seat_in, stem_in, 0.0024, Color32::from_rgb(130, 200, 245));
+                let stem_in = add3(seat_in, mul3(u_axis, bore * 0.32));
+                scene.push_rod(cam, seat_in, stem_in, 0.0022, Color32::from_rgb(130, 200, 245));
+                scene.push_disc_3d(cam, seat_in, u_perp, u_z, mul3(u_axis, -1.0), bore * 0.11, 8, valve_in_mat);
 
                 let seat_ex = add3(add3(ex_port, [0.0, 0.0, vz]), mul3(u_axis, -ex_travel));
-                let stem_ex = add3(seat_ex, mul3(u_axis, bore * 0.30));
-                scene.push_rod(cam, seat_ex, stem_ex, 0.0024, Color32::from_rgb(240, 140, 95));
+                let stem_ex = add3(seat_ex, mul3(u_axis, bore * 0.32));
+                scene.push_rod(cam, seat_ex, stem_ex, 0.0022, Color32::from_rgb(240, 140, 95));
+                scene.push_disc_3d(cam, seat_ex, u_perp, u_z, mul3(u_axis, -1.0), bore * 0.095, 8, valve_ex_mat);
             }
 
             if cyl.spark_firing {
@@ -1115,42 +1481,33 @@ fn build_v10_scene_3d(
                 scene.push_spark(cam, head_c, 0.007, Color32::WHITE);
             }
 
-            // Variable-Length Flared Intake Velocity Stack
+            // 2-Stage Flared Velocity Stack (Throttle Housing + Telescopic Flared Bellmouth)
             let stack_col = if highlight == EnginePart::IntakeTrumpets {
-                Color32::from_rgb(86, 102, 128)
+                Color32::from_rgb(98, 118, 148)
             } else {
-                Color32::from_rgb(56, 64, 78)
+                Color32::from_rgb(72, 82, 98)
             };
+            let stack_mat = Material::metal(stack_col);
+            let tb_mat = Material::matte(Color32::from_rgb(38, 43, 52));
             let runner_base = add3(in_port, mul3(u_axis, 0.016));
             let stack_dir = norm3(add3(mul3(u_axis, 0.92), mul3(u_perp, in_sign * 0.26)));
-            let trumpet_top = add3(runner_base, mul3(stack_dir, 0.030 + trumpet_len_m));
-            scene.push_cylinder_3d(
-                cam,
-                runner_base,
-                trumpet_top,
-                u_perp,
-                u_z,
-                bore * 0.20,
-                bore * 0.26,
-                12,
-                stack_col,
-                false,
-                true,
-            );
-            scene.push_disc_3d(
-                cam,
-                trumpet_top,
-                u_perp,
-                u_z,
-                bore * 0.23,
-                12,
-                Color32::from_rgb(12, 14, 18),
-                false,
-            );
+            let stack_u = norm3(cross3(stack_dir, u_z));
+            let tb_top = add3(runner_base, mul3(stack_dir, 0.032));
+            let bell_neck = add3(runner_base, mul3(stack_dir, 0.026 + trumpet_len_m * 0.72));
+            let trumpet_top = add3(runner_base, mul3(stack_dir, 0.034 + trumpet_len_m));
+
+            scene.push_cylinder_3d(cam, runner_base, tb_top, stack_u, u_z, bore * 0.21, bore * 0.20, 12, tb_mat, false);
+            scene.push_cylinder_3d(cam, tb_top, bell_neck, stack_u, u_z, bore * 0.195, bore * 0.215, 12, stack_mat, false);
+            scene.push_cylinder_3d(cam, bell_neck, trumpet_top, stack_u, u_z, bore * 0.215, bore * 0.295, 14, stack_mat, false);
+            scene.push_disc_3d(cam, trumpet_top, stack_u, u_z, stack_dir, bore * 0.245, 12, Material::matte(Color32::from_rgb(10, 12, 16)));
+
+            // Billet Fuel Injector Nozzle Pod
+            let inj_p = add3(tb_top, mul3(u_perp, in_sign * 0.014));
+            scene.push_box_3d(cam, inj_p, stack_u, stack_dir, u_z, 0.006, 0.008, 0.006, Material::metal(ACCENT_CYAN));
 
             let tps_ang = (snap.effective_throttle as f32) * 1.48;
             let butterfly_c = add3(runner_base, mul3(stack_dir, 0.025));
-            let plate_dir = add3(mul3(u_perp, tps_ang.cos()), mul3(stack_dir, tps_ang.sin()));
+            let plate_dir = add3(mul3(stack_u, tps_ang.cos()), mul3(stack_dir, tps_ang.sin()));
             scene.push_line_3d(
                 cam,
                 sub3(butterfly_c, mul3(plate_dir, bore * 0.16)),
@@ -1169,15 +1526,23 @@ fn build_v10_scene_3d(
                 trumpet_pts.push(p2);
             }
 
-            // Clean Sculpted Exhaust Primary -> Outer Collector Log (zero overlapping spiderweb lines!)
-            let p_mid = add3(add3(ex_port, mul3(u_axis, 0.014)), mul3(u_perp, ex_sign * 0.052));
-            let p_col = [ex_bank_x, 0.128, (z_cyl + 0.025).clamp(col_z_a, col_z_b)];
-            scene.push_rod(cam, ex_port, p_mid, 0.013, ex_col);
-            scene.push_rod(cam, p_mid, p_col, 0.013, ex_col);
+            // Curved Tubular Inconel Exhaust Primary + Head Flange Collar
+            let p_port_exit = add3(ex_port, mul3(u_perp, ex_sign * 0.016));
+            let p_bend1 = add3(add3(p_port_exit, mul3(u_axis, 0.012)), mul3(u_perp, ex_sign * 0.042));
+            let p_bend2 = [ex_bank_x * 0.90, 0.155, (z_cyl + 0.016).clamp(col_z_a, col_z_b)];
+            let p_col = [ex_bank_x, 0.118, (z_cyl + 0.042).clamp(col_z_a, col_z_b)];
+            scene.push_box_3d(cam, p_port_exit, u_perp, u_axis, u_z, 0.006, 0.016, 0.018, rib_mat);
+            scene.push_tube_chain_3d(
+                cam,
+                &[p_port_exit, p_bend1, p_bend2, p_col],
+                &[0.013, 0.014, 0.014, 0.015],
+                8,
+                ex_mat,
+            );
         }
     }
 
-    // 6. Central V-Valley High-Pressure Fuel Rail & Ignition Pack (Click Step 3)
+    // 6. Central V-Valley High-Pressure Fuel Rail & Ignition Coil Pack (Click Step 3)
     let mut rail_col = if ctrl.armed() {
         ACCENT_GREEN
     } else {
@@ -1186,41 +1551,44 @@ fn build_v10_scene_3d(
     if highlight == EnginePart::SparkPlugs {
         rail_col = tint_mix(rail_col, ACCENT_GREEN, 0.50);
     }
-    let rail_y = head_dist * 0.94 + 0.042;
+    let rail_mat = Material::metal(rail_col);
+    let coil_mat = Material::matte(tint_mix(rail_col, Color32::from_rgb(32, 38, 48), 0.35));
+    let rail_y = head_dist * 0.94 + 0.046;
     let mut rail_pts = Vec::new();
     for t in 0..5 {
         let zt = (t as f32 - 2.0) * throw_spacing;
-        scene.push_box_3d(
+        scene.push_cylinder_3d(
             cam,
-            [0.0, rail_y, zt],
+            [0.0, rail_y, zt - bay_hz],
+            [0.0, rail_y, zt + bay_hz],
             [1.0, 0.0, 0.0],
             [0.0, 1.0, 0.0],
-            [0.0, 0.0, 1.0],
-            0.014,
-            0.012,
-            bay_hz,
-            rail_col,
+            0.011,
+            0.011,
+            8,
+            rail_mat,
+            true,
         );
-        let cp = [0.0, rail_y + 0.008, zt];
+        let cp = [0.0, rail_y + 0.011, zt];
         scene.push_box_3d(
             cam,
             cp,
             [1.0, 0.0, 0.0],
             [0.0, 1.0, 0.0],
             [0.0, 0.0, 1.0],
-            0.018,
-            0.010,
+            0.017,
+            0.009,
             0.016,
-            rail_col,
+            coil_mat,
         );
         if let Some((p2, _, _)) = cam.project(cp) {
             rail_pts.push(p2);
         }
     }
 
-    // 7. Side High-Pressure N2 Pneumatic Accumulator Bottle (Click Step 2)
-    let bot_a = [0.232_f32, 0.026_f32, -0.09_f32];
-    let bot_b = [0.232_f32, 0.026_f32, 0.17_f32];
+    // 7. Side High-Pressure N2 Pneumatic Accumulator Bottle & Braided Mounts (Click Step 2)
+    let bot_a = [0.236_f32, 0.022_f32, -0.095_f32];
+    let bot_b = [0.236_f32, 0.022_f32, 0.175_f32];
     let mut bottle_col = if ctrl.n2_pressure_bar >= 100.0 {
         ACCENT_CYAN
     } else {
@@ -1229,33 +1597,34 @@ fn build_v10_scene_3d(
     if highlight == EnginePart::PneumaticHeads {
         bottle_col = tint_mix(bottle_col, ACCENT_CYAN, 0.50);
     }
+    let bottle_mat = Material::metal(bottle_col);
+    scene.push_cylinder_3d(cam, bot_a, bot_b, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], 0.032, 0.032, 14, bottle_mat, true);
     scene.push_cylinder_3d(
         cam,
-        bot_a,
         bot_b,
+        [bot_b[0], bot_b[1], bot_b[2] + 0.018],
         [1.0, 0.0, 0.0],
         [0.0, 1.0, 0.0],
-        0.032,
-        0.032,
+        0.026,
+        0.014,
         12,
-        bottle_col,
-        true,
+        rib_mat,
         true,
     );
-    for &bp in &[bot_a, [0.232, 0.026, 0.04], bot_b] {
+    for &bp in &[bot_a, [0.236, 0.022, 0.04], bot_b] {
         if let Some((p2, _, _)) = cam.project(bp) {
             n2_pts.push(p2);
         }
     }
 
-    // 8. Front Timing Damper Pulley (Drag when stopped to hand-crank)
-    let front_c0 = [0.0, 0.0, z_front - 0.030];
+    // 8. Front Spoked Harmonic Damper Pulley (Drag when stopped to hand-crank)
+    let front_c0 = [0.0, 0.0, z_front - 0.028];
     let front_c1 = [0.0, 0.0, z_front - 0.048];
-    let pulley_r = r_crank * 2.55;
+    let pulley_r = r_crank * 2.65;
     let pulley_col = if highlight == EnginePart::FlywheelHandCrank {
-        Color32::from_rgb(66, 76, 94)
+        Color32::from_rgb(76, 88, 108)
     } else {
-        Color32::from_rgb(42, 48, 58)
+        Color32::from_rgb(48, 55, 68)
     };
     scene.push_cylinder_3d(
         cam,
@@ -1264,25 +1633,29 @@ fn build_v10_scene_3d(
         [1.0, 0.0, 0.0],
         [0.0, 1.0, 0.0],
         pulley_r,
-        pulley_r,
+        pulley_r * 0.94,
         16,
-        pulley_col,
-        true,
+        Material::metal(pulley_col),
         true,
     );
     let ca = snap.crank_angle_rad as f32;
-    scene.push_line_3d(
-        cam,
-        [0.0, 0.0, front_c1[2] - 0.003],
-        [ca.sin() * pulley_r * 0.85, ca.cos() * pulley_r * 0.85, front_c1[2] - 0.003],
-        Stroke::new(3.0_f32, ACCENT_AMBER),
-    );
+    for s in 0..3 {
+        let ang = ca + (s as f32) * (2.0 * PI / 3.0);
+        let col = if s == 0 { ACCENT_AMBER } else { Color32::from_rgb(96, 106, 124) };
+        scene.push_line_3d(
+            cam,
+            [0.0, 0.0, front_c1[2] - 0.002],
+            [ang.sin() * pulley_r * 0.85, ang.cos() * pulley_r * 0.85, front_c1[2] - 0.002],
+            Stroke::new(2.8_f32, col),
+        );
+    }
     let front_pulley_pos = cam.project(front_c1).map(|(p, _, _)| p).unwrap_or(Pos2::ZERO);
 
-    // 9. Rear Carbon Flywheel + External Pneumatic Starter Drive (Click & Hold Step 4)
-    let fw_c0 = [0.0, 0.0, z_rear + 0.028];
-    let fw_c1 = [0.0, 0.0, z_rear + 0.052];
-    let fw_r = r_crank * 3.85;
+    // 9. Rear Stepped Multi-Plate Carbon Clutch Pack + Pneumatic Starter Gun (Click & Hold Step 4)
+    let fw_c0 = [0.0, 0.0, z_rear + 0.026];
+    let fw_c1 = [0.0, 0.0, z_rear + 0.046];
+    let cl_c2 = [0.0, 0.0, z_rear + 0.068];
+    let fw_r = r_crank * 3.95;
     scene.push_cylinder_3d(
         cam,
         fw_c0,
@@ -1291,15 +1664,26 @@ fn build_v10_scene_3d(
         [0.0, 1.0, 0.0],
         fw_r,
         fw_r,
-        16,
-        Color32::from_rgb(30, 34, 42),
+        18,
+        Material::metal(Color32::from_rgb(36, 42, 52)),
         true,
+    );
+    scene.push_cylinder_3d(
+        cam,
+        fw_c1,
+        cl_c2,
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        fw_r * 0.68,
+        fw_r * 0.62,
+        16,
+        carbon_mat,
         true,
     );
     scene.push_line_3d(
         cam,
-        [ca.sin() * (-fw_r * 0.85), ca.cos() * (-fw_r * 0.85), fw_c1[2] + 0.003],
-        [ca.sin() * (fw_r * 0.85), ca.cos() * (fw_r * 0.85), fw_c1[2] + 0.003],
+        [ca.sin() * (-fw_r * 0.60), ca.cos() * (-fw_r * 0.60), cl_c2[2] + 0.002],
+        [ca.sin() * (fw_r * 0.60), ca.cos() * (fw_r * 0.60), cl_c2[2] + 0.002],
         Stroke::new(2.4_f32, Color32::from_rgb(122, 132, 150)),
     );
 
@@ -1314,21 +1698,12 @@ fn build_v10_scene_3d(
     if highlight == EnginePart::CrankHubStarter {
         starter_col = tint_mix(starter_col, ACCENT_AMBER, 0.45);
     }
-    let starter_a = [0.0, 0.0, z_rear + 0.054];
-    let starter_b = [0.0, 0.0, z_rear + 0.165];
-    scene.push_cylinder_3d(
-        cam,
-        starter_a,
-        starter_b,
-        [1.0, 0.0, 0.0],
-        [0.0, 1.0, 0.0],
-        0.032,
-        0.035,
-        12,
-        starter_col,
-        true,
-        true,
-    );
+    let starter_mat = Material::metal(starter_col);
+    let starter_a = [0.0, 0.0, z_rear + 0.070];
+    let starter_mid = [0.0, 0.0, z_rear + 0.135];
+    let starter_b = [0.0, 0.0, z_rear + 0.185];
+    scene.push_cylinder_3d(cam, starter_a, starter_mid, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], 0.024, 0.032, 12, starter_mat, true);
+    scene.push_cylinder_3d(cam, starter_mid, starter_b, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], 0.034, 0.036, 12, starter_mat, true);
     let starter_pos = cam.project(starter_b).map(|(p, _, _)| p).unwrap_or(Pos2::ZERO);
 
     HitTargets3D {
@@ -1381,6 +1756,16 @@ fn draw_top_hud(
     } else {
         format!("{}", snap.gear)
     };
+    let torque_col = if snap.torque_nm < -8.0 {
+        ACCENT_CYAN
+    } else {
+        ACCENT_AMBER
+    };
+    let torque_str = if snap.torque_nm.abs() < 0.5 {
+        "0 Nm".to_string()
+    } else {
+        format!("{:+.0} Nm", snap.torque_nm)
+    };
     let cols: [(&str, String, Color32, f32); 5] = [
         (
             "RPM",
@@ -1389,7 +1774,7 @@ fn draw_top_hud(
             center_x - 190.0,
         ),
         ("POWER", format!("{:3.0} BHP", snap.power_bhp.max(0.0)), ACCENT_GREEN, center_x - 95.0),
-        ("TORQUE", format!("{:3.0} Nm", snap.torque_nm.max(0.0)), ACCENT_AMBER, center_x + 5.0),
+        ("TORQUE", torque_str, torque_col, center_x + 5.0),
         ("GEAR", gear_str, ACCENT_CYAN, center_x + 95.0),
         ("SPEED", format!("{:3.0} km/h", snap.speed_kmh), TEXT_PRIMARY, center_x + 175.0),
     ];
@@ -1406,6 +1791,8 @@ fn draw_top_hud(
         ("DETONATION", ACCENT_RED)
     } else if snap.valve_float_active {
         ("VALVE FLOAT", ACCENT_AMBER)
+    } else if snap.gear > 0 && snap.torque_nm < -12.0 && ctrl.throttle < 0.03 {
+        ("ENG BRAKE", ACCENT_CYAN)
     } else if snap.is_running {
         ("RUNNING", ACCENT_GREEN)
     } else if ctrl.starter_active {
@@ -1520,7 +1907,7 @@ fn draw_vertical_throttle_slider(
     p.text(
         Pos2::new(bar_rect.left(), bar_rect.bottom() + 18.0),
         Align2::LEFT_TOP,
-        "[Z/X] Shift  •  [Q] Auto  •  [ESC] Reset",
+        "[Z/X] Shift  •  [N] Neutral  •  [Q] Start  •  [ESC] Reset",
         FontId::proportional(10.5),
         Color32::from_rgb(102, 110, 125),
     );
@@ -1621,6 +2008,14 @@ fn draw_dyno_card(ui: &mut egui::Ui, snap: &TelemetrySnapshot, ctrl: &mut Shared
     let pull_resp = ui.interact(pull_rect, ui.id().with("dyno_pull"), Sense::click());
     let clr_resp = ui.interact(clr_rect, ui.id().with("dyno_clr"), Sense::click());
     if pull_resp.clicked() {
+        if !ctrl.armed() || ctrl.n2_pressure_bar < 100.0 || !ctrl.preheat_on() {
+            ctrl.coolant_heater_on = true;
+            ctrl.oil_heater_on = true;
+            ctrl.n2_pressure_bar = 165.0;
+            ctrl.fuel_pump_on = true;
+            ctrl.ignition_on = true;
+            ctrl.starter_active = false;
+        }
         ctrl.bench_mode = BenchMode::DynoSweep;
         ctrl.start_dyno_sweep = true;
     }

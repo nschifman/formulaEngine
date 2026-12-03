@@ -209,6 +209,9 @@ fn start_audio_or_fallback(
                 if queued < TARGET_LEAD_FRAMES {
                     sync_controls_in(&controls, &mut local_ctrl);
                     let prev_mode = local_ctrl.bench_mode;
+                    let did_rig_change = local_ctrl.quick_start_trigger
+                        || local_ctrl.reset_repair_trigger
+                        || local_ctrl.start_dyno_sweep;
                     let batch = (TARGET_LEAD_FRAMES - queued).min(256);
                     for _ in 0..batch {
                         let (l, r) = sim.step_sample(&mut local_ctrl);
@@ -217,7 +220,7 @@ fn start_audio_or_fallback(
                         }
                         snap_counter += 1;
                     }
-                    sync_controls_out(&controls, &local_ctrl, prev_mode);
+                    sync_controls_out(&controls, &local_ctrl, prev_mode, did_rig_change);
 
                     if snap_counter >= snap_interval {
                         snap_counter = 0;
@@ -237,11 +240,14 @@ fn start_audio_or_fallback(
 
                 sync_controls_in(&controls, &mut local_ctrl);
                 let prev_mode = local_ctrl.bench_mode;
+                let did_rig_change = local_ctrl.quick_start_trigger
+                    || local_ctrl.reset_repair_trigger
+                    || local_ctrl.start_dyno_sweep;
                 let samples = (elapsed * SIM_SAMPLE_RATE).round() as usize;
                 for _ in 0..samples {
                     let _ = sim.step_sample(&mut local_ctrl);
                 }
-                sync_controls_out(&controls, &local_ctrl, prev_mode);
+                sync_controls_out(&controls, &local_ctrl, prev_mode, did_rig_change);
                 if let Ok(mut t) = telemetry.try_lock() {
                     *t = sim.snapshot(&local_ctrl);
                 }
@@ -271,8 +277,19 @@ fn sync_controls_out(
     controls: &Arc<Mutex<SharedControls>>,
     local: &SharedControls,
     prev_mode: BenchMode,
+    did_rig_change: bool,
 ) {
     if let Ok(mut guard) = controls.try_lock() {
+        if did_rig_change {
+            guard.coolant_heater_on = local.coolant_heater_on;
+            guard.oil_heater_on = local.oil_heater_on;
+            guard.n2_pressure_bar = local.n2_pressure_bar;
+            guard.fuel_pump_on = local.fuel_pump_on;
+            guard.ignition_on = local.ignition_on;
+            guard.starter_active = local.starter_active;
+            guard.throttle = local.throttle;
+            guard.bench_mode = local.bench_mode;
+        }
         if prev_mode == BenchMode::DynoSweep && local.bench_mode != BenchMode::DynoSweep {
             guard.bench_mode = local.bench_mode;
             guard.dyno_brake_load = local.dyno_brake_load;
