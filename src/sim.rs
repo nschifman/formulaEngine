@@ -101,6 +101,7 @@ pub struct SharedControls {
     pub throttle: f64,
     pub idle_rpm_target: f64,
     pub rev_limit_rpm: f64,
+    pub rev_limiter_enabled: bool,
     pub lambda_target: f64,
     pub spark_offset_deg: f64,
     pub trumpets_auto: bool,
@@ -164,6 +165,7 @@ impl Default for SharedControls {
             throttle: 0.0,
             idle_rpm_target: 4000.0,
             rev_limit_rpm: 19500.0,
+            rev_limiter_enabled: true,
             lambda_target: 0.88,
             spark_offset_deg: 0.0,
             trumpets_auto: true,
@@ -991,6 +993,7 @@ pub struct EngineSim {
     idle_integral: f64,
     effective_throttle: f64,
     rev_cut_timer: f64,
+    rev_cycle_phase: f64,
     post_cut_timer: f64,
     rev_limiter_active: bool,
     shift_cut_timer: f64,
@@ -1084,6 +1087,7 @@ impl EngineSim {
             idle_integral: 0.05,
             effective_throttle: 0.0,
             rev_cut_timer: 0.0,
+            rev_cycle_phase: 0.0,
             post_cut_timer: 0.0,
             rev_limiter_active: false,
             shift_cut_timer: 0.0,
@@ -1188,6 +1192,9 @@ impl EngineSim {
         self.monza_dist_m = 0.0;
         self.dyno_sweep_running = false;
         self.plenum_pressure_pa = P_ATM;
+        self.rev_cut_timer = 0.0;
+        self.rev_cycle_phase = 0.0;
+        self.rev_limiter_active = false;
         self.post_cut_timer = 0.0;
         self.shift_sync_timer = 0.0;
         self.firing_work_buf = [0.0; NUM_CYL];
@@ -1476,18 +1483,37 @@ impl EngineSim {
             requested_throttle.max(idle_cmd)
         };
 
-        // 3. Rev Limiter + Overrun DFCO (hard ignition/fuel cut on limiter or upshift)
-        if rpm >= ctrl.rev_limit_rpm {
-            self.rev_cut_timer = 0.022;
-            self.rev_limiter_active = true;
-        } else if self.rev_cut_timer > 0.0 {
-            self.rev_cut_timer = (self.rev_cut_timer - dt).max(0.0);
-            self.rev_limiter_active = true;
+        // 3. Rhythmic Hard Ignition-Cut F1 Rev Limiter + Overrun DFCO
+        let mut rev_spark_cut = false;
+        if ctrl.rev_limiter_enabled {
+            if rpm >= ctrl.rev_limit_rpm {
+                self.rev_limiter_active = true;
+                self.rev_cut_timer = 0.032;
+            } else if self.rev_limiter_active
+                && rpm < ctrl.rev_limit_rpm - 220.0
+                && self.rev_cut_timer <= 0.0
+            {
+                self.rev_limiter_active = false;
+                self.rev_cycle_phase = 0.0;
+            }
+
+            if self.rev_cut_timer > 0.0 {
+                self.rev_cut_timer = (self.rev_cut_timer - dt).max(0.0);
+            }
+
+            if self.rev_limiter_active {
+                self.rev_cycle_phase = (self.rev_cycle_phase + dt) % 0.056;
+                // Rhythmic ~17.8 Hz F1 hard ignition-cut bounce (always cut if > +120 RPM overshoot)
+                rev_spark_cut = self.rev_cycle_phase < 0.034 || rpm > ctrl.rev_limit_rpm + 120.0;
+            }
         } else {
             self.rev_limiter_active = false;
+            self.rev_cut_timer = 0.0;
+            self.rev_cycle_phase = 0.0;
         }
-        let fuel_cut = self.rev_cut_timer > 0.0 || self.shift_cut_timer > 0.0 || overrun_fuel_cut;
-        let global_spark_cut = self.rev_cut_timer > 0.0 || self.shift_cut_timer > 0.0;
+
+        let fuel_cut = self.shift_cut_timer > 0.0 || overrun_fuel_cut;
+        let global_spark_cut = rev_spark_cut || self.shift_cut_timer > 0.0;
         if global_spark_cut {
             self.post_cut_timer = 0.08;
         } else if self.post_cut_timer > 0.0 {
@@ -1635,10 +1661,11 @@ impl EngineSim {
 
             cyl.intake_runner.flow_to_cylinder_intake(dm_in, cyl.temp_k, dt);
 
-            // Fuel injection during intake stroke (cut cleanly during shift/rev cut for click-free seamless shifts)
+            // Fuel injection during intake stroke (15% film on rev-cut for authentic header crackle; cut cleanly on shift)
             if dm_in > 0.0 && ctrl.fuel_pump_on && !fuel_cut {
                 let target_afr = AFR_STOICH * ctrl.lambda_target.clamp(0.72, 1.25);
-                cyl.fuel_mass += dm_in / target_afr;
+                let film_scale = if rev_spark_cut { 0.15 } else { 1.0 };
+                cyl.fuel_mass += (dm_in / target_afr) * film_scale;
             }
 
             // Spark Trigger at spark_angle_rad
@@ -2745,6 +2772,90 @@ mod tests {
             "Expected estimated speed to climb cleanly in 7th gear ({:.1} -> {:.1} km/h)",
             start_kmh,
             snap.speed_kmh
+        );
+    }
+
+    #[test]
+    fn rev_limiter_caps_rpm_and_bounces_rhythmically_in_neutral_and_high_gear() {
+        // 1. Neutral (FreeRev) bounce against 16,000 RPM limit
+        let mut sim = EngineSim::new(48_000.0);
+        let mut ctrl = SharedControls::default();
+        sim.quick_start(&mut ctrl);
+        ctrl.bench_mode = BenchMode::FreeRev;
+        ctrl.rev_limit_rpm = 16_000.0;
+        ctrl.rev_limiter_enabled = true;
+        ctrl.throttle = 1.0;
+
+        let mut max_rpm_free = 0.0_f64;
+        let mut saw_limiter_free = false;
+        for _ in 0..36_000 {
+            let (l, r) = sim.step_sample(&mut ctrl);
+            assert!(l.is_finite() && r.is_finite() && l.abs() <= 1.0 && r.abs() <= 1.0);
+            let cur_rpm = sim.omega_rad_s * 60.0 / (2.0 * PI);
+            max_rpm_free = max_rpm_free.max(cur_rpm);
+            saw_limiter_free |= sim.rev_limiter_active;
+        }
+        assert!(saw_limiter_free, "Expected FreeRev to hit rev limiter");
+        assert!(
+            max_rpm_free <= 16_700.0,
+            "Expected FreeRev RPM capped <= 16,700, got {:.1}",
+            max_rpm_free
+        );
+
+        // 2. High gear (5th) rhythmic bounce against 17,000 RPM limit
+        let mut sim_g = EngineSim::new(48_000.0);
+        let mut ctrl_g = SharedControls::default();
+        sim_g.quick_start(&mut ctrl_g);
+        ctrl_g.bench_mode = BenchMode::TrackManualGearbox;
+        ctrl_g.requested_gear = 5;
+        ctrl_g.rev_limit_rpm = 17_000.0;
+        ctrl_g.rev_limiter_enabled = true;
+        ctrl_g.throttle = 1.0;
+        let wheel_to_crank_5 = WHEEL_RADIUS_M / (GEAR_RATIOS[4] * FINAL_DRIVE);
+        sim_g.omega_rad_s = 16_800.0 * 2.0 * PI / 60.0;
+        sim_g.car_speed_ms = sim_g.omega_rad_s * wheel_to_crank_5;
+
+        let mut saw_cut = false;
+        let mut saw_fire = false;
+        for step in 0..36_000 {
+            sim_g.step_sample(&mut ctrl_g);
+            let cur_rpm = sim_g.omega_rad_s * 60.0 / (2.0 * PI);
+            assert!(
+                cur_rpm >= 16_400.0 && cur_rpm <= 17_500.0,
+                "Expected 5th-gear limiter bounce in 16,400..17,500 RPM, got {:.1}",
+                cur_rpm
+            );
+            if step > 12_000 {
+                if sim_g.cylinders[0].spark_cut_this_cycle {
+                    saw_cut = true;
+                } else if sim_g.cylinders[0].combusting {
+                    saw_fire = true;
+                }
+            }
+        }
+        assert!(
+            saw_cut && saw_fire,
+            "Expected rhythmic ignition cut & fire bounce (cut={}, fire={})",
+            saw_cut,
+            saw_fire
+        );
+
+        // 3. Disabled limiter allows spinning freely past 17,500 RPM
+        let mut sim_off = EngineSim::new(48_000.0);
+        let mut ctrl_off = SharedControls::default();
+        sim_off.quick_start(&mut ctrl_off);
+        ctrl_off.bench_mode = BenchMode::FreeRev;
+        ctrl_off.rev_limit_rpm = 16_000.0;
+        ctrl_off.rev_limiter_enabled = false;
+        ctrl_off.throttle = 1.0;
+        for _ in 0..24_000 {
+            sim_off.step_sample(&mut ctrl_off);
+        }
+        let free_rpm = sim_off.omega_rad_s * 60.0 / (2.0 * PI);
+        assert!(
+            free_rpm > 17_500.0,
+            "Expected disabled limiter to allow > 17,500 RPM, got {:.1}",
+            free_rpm
         );
     }
 }
