@@ -66,7 +66,6 @@ pub const GEAR_RATIOS: [f64; 7] = [2.85, 2.22, 1.80, 1.50, 1.29, 1.16, 1.08];
 const FINAL_DRIVE: f64 = 5.85;
 const WHEEL_RADIUS_M: f64 = 0.33;
 const CAR_MASS_KG: f64 = 605.0;
-const CAR_CDA: f64 = 1.12;
 
 #[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1843,10 +1842,8 @@ impl EngineSim {
                 let total_ratio = GEAR_RATIOS[g - 1] * FINAL_DRIVE;
                 let wheel_to_crank = WHEEL_RADIUS_M / total_ratio;
 
-                // Aero drag + rolling resistance reflected to crank
-                let f_aero = 0.5 * 1.20 * CAR_CDA * self.car_speed_ms * self.car_speed_ms;
-                let f_roll = 180.0;
-                let f_total = f_aero + f_roll + (brake_torque_car / WHEEL_RADIUS_M);
+                // Pure engine-on-bench geared inertia (no car aero or tire rolling drag; speed is estimated from gear ratio)
+                let f_total = brake_torque_car / WHEEL_RADIUS_M;
 
                 // Smooth raised-sine dog-box synchronizer during gear change vs locked driveline
                 if self.shift_sync_timer > 0.0 {
@@ -2717,6 +2714,37 @@ mod tests {
             "Expected stronger negative engine-braking torque in 2nd gear ({:.1} Nm vs 3rd {:.1} Nm)",
             snap2.torque_nm,
             snap3.torque_nm
+        );
+    }
+
+    #[test]
+    fn high_gear_full_throttle_accelerates_without_aero_drag_drop() {
+        let mut sim = EngineSim::new(48_000.0);
+        let mut ctrl = SharedControls::default();
+        sim.quick_start(&mut ctrl);
+        ctrl.bench_mode = BenchMode::TrackManualGearbox;
+        ctrl.requested_gear = 7;
+        ctrl.throttle = 1.0;
+
+        let wheel_to_crank_7 = WHEEL_RADIUS_M / (GEAR_RATIOS[6] * FINAL_DRIVE);
+        sim.omega_rad_s = 17_000.0 * 2.0 * PI / 60.0;
+        sim.car_speed_ms = sim.omega_rad_s * wheel_to_crank_7;
+        let start_kmh = sim.car_speed_ms * 3.6;
+
+        for _ in 0..48_000 {
+            sim.step_sample(&mut ctrl);
+        }
+        let snap = sim.snapshot(&ctrl);
+        assert!(
+            snap.rpm > 18_400.0,
+            "Expected 7th gear WOT to pull cleanly above 18.4k RPM without aero bogging, got {:.1} RPM",
+            snap.rpm
+        );
+        assert!(
+            snap.speed_kmh > start_kmh + 25.0,
+            "Expected estimated speed to climb cleanly in 7th gear ({:.1} -> {:.1} km/h)",
+            start_kmh,
+            snap.speed_kmh
         );
     }
 }
