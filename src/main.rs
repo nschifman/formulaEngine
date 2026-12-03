@@ -211,6 +211,7 @@ fn start_audio_or_fallback(
                     let prev_mode = local_ctrl.bench_mode;
                     let did_rig_change = local_ctrl.quick_start_trigger
                         || local_ctrl.reset_repair_trigger
+                        || local_ctrl.birthday_trigger
                         || local_ctrl.start_dyno_sweep;
                     let batch = (TARGET_LEAD_FRAMES - queued).min(256);
                     for _ in 0..batch {
@@ -242,6 +243,7 @@ fn start_audio_or_fallback(
                 let prev_mode = local_ctrl.bench_mode;
                 let did_rig_change = local_ctrl.quick_start_trigger
                     || local_ctrl.reset_repair_trigger
+                    || local_ctrl.birthday_trigger
                     || local_ctrl.start_dyno_sweep;
                 let samples = (elapsed * SIM_SAMPLE_RATE).round() as usize;
                 for _ in 0..samples {
@@ -267,6 +269,7 @@ fn sync_controls_in(controls: &Arc<Mutex<SharedControls>>, local: &mut SharedCon
         *local = *guard;
         guard.quick_start_trigger = false;
         guard.reset_repair_trigger = false;
+        guard.birthday_trigger = false;
         guard.start_dyno_sweep = false;
         guard.clear_dyno_trace = false;
         guard.manual_crank_delta_rad = 0.0;

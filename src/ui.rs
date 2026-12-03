@@ -196,6 +196,17 @@ impl FormulaApp {
                 ctrl.starter_active = false;
                 ctrl.quick_start_trigger = true;
             }
+            if i.modifiers.ctrl && i.key_pressed(egui::Key::F) {
+                ctrl.coolant_heater_on = true;
+                ctrl.oil_heater_on = true;
+                ctrl.n2_pressure_bar = 165.0;
+                ctrl.fuel_pump_on = true;
+                ctrl.ignition_on = true;
+                ctrl.starter_active = false;
+                ctrl.bench_mode = BenchMode::FreeRev;
+                ctrl.throttle = 0.0;
+                ctrl.birthday_trigger = true;
+            }
             if i.key_pressed(egui::Key::R) {
                 self.cam_yaw = -0.62;
                 self.cam_pitch = 0.34;
@@ -1806,6 +1817,8 @@ fn draw_top_hud(
         ("VALVE FLOAT", ACCENT_AMBER)
     } else if snap.rev_limiter_active {
         ("REV LIMIT", ACCENT_RED)
+    } else if snap.birthday_active {
+        ("HAPPY BDAY", ACCENT_AMBER)
     } else if snap.gear > 0 && snap.torque_nm < -12.0 && ctrl.throttle < 0.03 {
         ("ENG BRAKE", ACCENT_CYAN)
     } else if snap.is_running {

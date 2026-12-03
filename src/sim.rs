@@ -116,6 +116,7 @@ pub struct SharedControls {
     pub clear_dyno_trace: bool,
     pub quick_start_trigger: bool,
     pub reset_repair_trigger: bool,
+    pub birthday_trigger: bool,
     pub manual_crank_delta_rad: f64,
 
     // Audio
@@ -179,6 +180,7 @@ impl Default for SharedControls {
             clear_dyno_trace: false,
             quick_start_trigger: false,
             reset_repair_trigger: false,
+            birthday_trigger: false,
             manual_crank_delta_rad: 0.0,
 
             master_volume: 0.65,
@@ -246,6 +248,7 @@ pub struct TelemetrySnapshot {
     pub valve_float_active: bool,
     pub cold_seized: bool,
     pub rev_limiter_active: bool,
+    pub birthday_active: bool,
     pub is_running: bool,
     pub gear: usize,
     pub speed_kmh: f64,
@@ -285,6 +288,7 @@ impl Default for TelemetrySnapshot {
             valve_float_active: false,
             cold_seized: false,
             rev_limiter_active: false,
+            birthday_active: false,
             is_running: false,
             gear: 0,
             speed_kmh: 0.0,
@@ -311,6 +315,35 @@ const PRIMARY_OFFSETS_M: [f64; NUM_CYL] = [0.05, 0.04, 0.03, 0.02, 0.01, 0.05, 0
 const SOUND_ATTENUATION: [f32; NUM_CYL] = [0.8, 1.0, 1.1, 0.9, 0.7, 0.7, 0.8, 1.0, 1.1, 0.7];
 const PRIMARY_BASE_LEN_M: f64 = 0.45;
 const BANK_COLLECTOR_LEN_M: [f64; 2] = [0.55, 0.60];
+
+/// Lotus-style "Happy Birthday" ECU pitch governor table (Key of A Major, RPM = 12 * f_Hz)
+const BIRTHDAY_NOTES: [(f64, f64); 25] = [
+    (7_911.0, 0.34),
+    (7_911.0, 0.18),
+    (8_880.0, 0.48),
+    (7_911.0, 0.48),
+    (10_560.0, 0.48),
+    (9_967.0, 0.88),
+    (7_911.0, 0.34),
+    (7_911.0, 0.18),
+    (8_880.0, 0.48),
+    (7_911.0, 0.48),
+    (11_853.0, 0.48),
+    (10_560.0, 0.88),
+    (7_911.0, 0.34),
+    (7_911.0, 0.18),
+    (15_822.0, 0.48),
+    (13_305.0, 0.48),
+    (10_560.0, 0.48),
+    (9_967.0, 0.48),
+    (8_880.0, 0.82),
+    (14_096.0, 0.34),
+    (14_096.0, 0.18),
+    (13_305.0, 0.48),
+    (10_560.0, 0.48),
+    (11_853.0, 0.48),
+    (10_560.0, 1.05),
+];
 
 /// Compressible finite-volume gas node (ported from engine-sim's GasSystem)
 #[derive(Clone, Copy)]
@@ -1001,6 +1034,9 @@ pub struct EngineSim {
     blip_timer: f64,
     shift_cooldown: f64,
     last_gear: usize,
+    birthday_active: bool,
+    birthday_note_idx: usize,
+    birthday_note_elapsed: f64,
 
     // Cycle-averaged torque & filtered telemetry
     firing_work_buf: [f64; NUM_CYL],
@@ -1095,6 +1131,9 @@ impl EngineSim {
             blip_timer: 0.0,
             shift_cooldown: 0.0,
             last_gear: 1,
+            birthday_active: false,
+            birthday_note_idx: 0,
+            birthday_note_elapsed: 0.0,
 
             firing_work_buf: [0.0; NUM_CYL],
             firing_angle_buf: [0.0; NUM_CYL],
@@ -1191,6 +1230,9 @@ impl EngineSim {
         self.car_speed_ms = 0.0;
         self.monza_dist_m = 0.0;
         self.dyno_sweep_running = false;
+        self.birthday_active = false;
+        self.birthday_note_idx = 0;
+        self.birthday_note_elapsed = 0.0;
         self.plenum_pressure_pa = P_ATM;
         self.rev_cut_timer = 0.0;
         self.rev_cycle_phase = 0.0;
@@ -1268,10 +1310,36 @@ impl EngineSim {
                 self.quick_start(ctrl);
             }
             ctrl.bench_mode = BenchMode::DynoSweep;
+            self.birthday_active = false;
+            self.birthday_note_idx = 0;
+            self.birthday_note_elapsed = 0.0;
             self.dyno_sweep_running = true;
             self.dyno_sweep_rpm = 5500.0;
             if self.omega_rad_s < 520.0 {
                 self.omega_rad_s = 5500.0 * 2.0 * PI / 60.0;
+            }
+        }
+        if ctrl.birthday_trigger {
+            ctrl.birthday_trigger = false;
+            if self.birthday_active {
+                self.birthday_active = false;
+                self.birthday_note_idx = 0;
+                self.birthday_note_elapsed = 0.0;
+            } else {
+                if self.coolant_temp_c < 60.0
+                    || self.oil_temp_c < 60.0
+                    || !ctrl.armed()
+                    || ctrl.n2_pressure_bar < 100.0
+                    || (self.omega_rad_s * 60.0 / (2.0 * PI)) < 1500.0
+                {
+                    self.quick_start(ctrl);
+                }
+                ctrl.bench_mode = BenchMode::FreeRev;
+                ctrl.throttle = 0.0;
+                self.dyno_sweep_running = false;
+                self.birthday_active = true;
+                self.birthday_note_idx = 0;
+                self.birthday_note_elapsed = 0.0;
             }
         }
         if ctrl.manual_crank_delta_rad.abs() > 1e-7 {
@@ -1457,6 +1525,56 @@ impl EngineSim {
             }
         }
 
+        // Hidden ECU Pitch Governor (Happy Birthday in Free-Rev)
+        let mut birthday_spark_cut = false;
+        let mut birthday_overrun_cut = false;
+        if self.birthday_active {
+            if ctrl.throttle > 0.05
+                || ctrl.bench_mode != BenchMode::FreeRev
+                || !ctrl.ignition_on
+                || !ctrl.fuel_pump_on
+            {
+                self.birthday_active = false;
+                self.birthday_note_idx = 0;
+                self.birthday_note_elapsed = 0.0;
+            } else if self.birthday_note_idx >= BIRTHDAY_NOTES.len() {
+                self.birthday_active = false;
+                self.birthday_note_idx = 0;
+                self.birthday_note_elapsed = 0.0;
+            } else {
+                self.birthday_note_elapsed += dt;
+                let (_, dur_s) = BIRTHDAY_NOTES[self.birthday_note_idx];
+                if self.birthday_note_elapsed >= dur_s {
+                    self.birthday_note_idx += 1;
+                    self.birthday_note_elapsed = 0.0;
+                }
+                if self.birthday_note_idx >= BIRTHDAY_NOTES.len() {
+                    self.birthday_active = false;
+                    self.birthday_note_idx = 0;
+                    self.birthday_note_elapsed = 0.0;
+                } else {
+                    let (target_rpm, dur_s) = BIRTHDAY_NOTES[self.birthday_note_idx];
+                    let is_gap = self.birthday_note_idx + 1 < BIRTHDAY_NOTES.len()
+                        && self.birthday_note_elapsed > (dur_s - 0.045);
+                    if is_gap {
+                        requested_throttle = 0.0;
+                        birthday_spark_cut = true;
+                        birthday_overrun_cut = true;
+                    } else {
+                        let err = target_rpm - rpm;
+                        let ff = (0.045 + 0.000011 * target_rpm).clamp(0.06, 0.25);
+                        requested_throttle = (ff + err * 0.0022).clamp(0.0, 1.0);
+                        if err < -55.0 {
+                            birthday_spark_cut = true;
+                        }
+                        if err < -65.0 {
+                            birthday_overrun_cut = true;
+                        }
+                    }
+                }
+            }
+        }
+
         // 2. Idle Air Control, Overrun Fuel Cut-Off (DFCO) & Effective Throttle
         if self.omega_rad_s > 150.0
             && ctrl.ignition_on
@@ -1473,10 +1591,11 @@ impl EngineSim {
         } else {
             0.035
         };
-        let overrun_fuel_cut = requested_throttle < 0.015
+        let overrun_fuel_cut = (requested_throttle < 0.015
             && rpm > ctrl.idle_rpm_target + 1400.0
             && self.blip_timer <= 0.0
-            && !ctrl.starter_active;
+            && !ctrl.starter_active)
+            || birthday_overrun_cut;
         self.effective_throttle = if overrun_fuel_cut {
             0.004
         } else {
@@ -1485,7 +1604,7 @@ impl EngineSim {
 
         // 3. Rhythmic Hard Ignition-Cut F1 Rev Limiter + Overrun DFCO
         let mut rev_spark_cut = false;
-        if ctrl.rev_limiter_enabled {
+        if ctrl.rev_limiter_enabled && !self.birthday_active {
             if rpm >= ctrl.rev_limit_rpm {
                 self.rev_limiter_active = true;
                 self.rev_cut_timer = 0.032;
@@ -1513,7 +1632,7 @@ impl EngineSim {
         }
 
         let fuel_cut = self.shift_cut_timer > 0.0 || overrun_fuel_cut;
-        let global_spark_cut = rev_spark_cut || self.shift_cut_timer > 0.0;
+        let global_spark_cut = rev_spark_cut || birthday_spark_cut || self.shift_cut_timer > 0.0;
         if global_spark_cut {
             self.post_cut_timer = 0.08;
         } else if self.post_cut_timer > 0.0 {
@@ -2067,6 +2186,7 @@ impl EngineSim {
             valve_float_active: self.valve_float_active,
             cold_seized: self.cold_seized,
             rev_limiter_active: self.rev_limiter_active,
+            birthday_active: self.birthday_active,
             is_running: rpm > 1500.0 && ctrl.ignition_on && ctrl.fuel_pump_on,
             gear,
             speed_kmh: self.car_speed_ms * 3.6,
@@ -2857,5 +2977,57 @@ mod tests {
             "Expected disabled limiter to allow > 17,500 RPM, got {:.1}",
             free_rpm
         );
+    }
+
+    #[test]
+    fn birthday_easter_egg_plays_notes_in_tune_and_finishes_cleanly() {
+        let mut sim = EngineSim::new(48_000.0);
+        let mut ctrl = SharedControls::default();
+        ctrl.birthday_trigger = true;
+
+        let mut peak_rpm = 0.0_f64;
+        for step in 0..672_000 {
+            let (l, r) = sim.step_sample(&mut ctrl);
+            assert!(
+                l.is_finite() && r.is_finite() && l.abs() <= 1.2 && r.abs() <= 1.2,
+                "Audio out of bounds at step {}: ({}, {})",
+                step,
+                l,
+                r
+            );
+            let rpm = sim.omega_rad_s * 60.0 / (2.0 * PI);
+            if rpm > peak_rpm {
+                peak_rpm = rpm;
+            }
+            if step == 100 {
+                let mid = sim.snapshot(&ctrl);
+                assert!(mid.birthday_active, "Expected birthday playback active right after trigger");
+                assert!(mid.is_running, "Expected cold-started engine to be running");
+            }
+        }
+
+        let snap_done = sim.snapshot(&ctrl);
+        assert!(
+            peak_rpm > 14_800.0,
+            "Expected melody high E6 (~15,822 RPM) to reach > 14,800 RPM, got {:.1}",
+            peak_rpm
+        );
+        assert!(
+            !snap_done.birthday_active,
+            "Expected Happy Birthday sequence to finish within 14s"
+        );
+        assert!(
+            snap_done.rpm < 5_500.0,
+            "Expected engine to settle back toward idle after sequence, got {:.1} RPM",
+            snap_done.rpm
+        );
+
+        // Second trigger starts cleanly, and a repeat trigger toggles off immediately
+        ctrl.birthday_trigger = true;
+        sim.step_sample(&mut ctrl);
+        assert!(sim.snapshot(&ctrl).birthday_active, "Expected re-trigger to activate playback");
+        ctrl.birthday_trigger = true;
+        sim.step_sample(&mut ctrl);
+        assert!(!sim.snapshot(&ctrl).birthday_active, "Expected second Ctrl+F trigger to cancel playback");
     }
 }
