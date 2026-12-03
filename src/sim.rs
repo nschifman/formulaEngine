@@ -66,6 +66,7 @@ pub const GEAR_RATIOS: [f64; 7] = [2.85, 2.22, 1.80, 1.50, 1.29, 1.16, 1.08];
 const FINAL_DRIVE: f64 = 5.85;
 const WHEEL_RADIUS_M: f64 = 0.33;
 const CAR_MASS_KG: f64 = 605.0;
+const CAR_CDA: f64 = 1.12;
 
 #[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -110,6 +111,7 @@ pub struct SharedControls {
     pub dyno_brake_load: f64,
     pub dyno_hold_rpm: f64,
     pub requested_gear: usize,
+    pub track_drag_enabled: bool,
     pub start_dyno_sweep: bool,
     pub clear_dyno_trace: bool,
     pub quick_start_trigger: bool,
@@ -172,6 +174,7 @@ impl Default for SharedControls {
             dyno_brake_load: 0.35,
             dyno_hold_rpm: 14000.0,
             requested_gear: 1,
+            track_drag_enabled: false,
             start_dyno_sweep: false,
             clear_dyno_trace: false,
             quick_start_trigger: false,
@@ -1944,8 +1947,13 @@ impl EngineSim {
                 let total_ratio = GEAR_RATIOS[g - 1] * FINAL_DRIVE;
                 let wheel_to_crank = WHEEL_RADIUS_M / total_ratio;
 
-                // Pure engine-on-bench geared inertia (no car aero or tire rolling drag; speed is estimated from gear ratio)
-                let f_total = brake_torque_car / WHEEL_RADIUS_M;
+                // On Track: F1 aero drag + rolling resistance reflected to crank; On Bench: geared inertia only
+                let f_drag = if ctrl.track_drag_enabled {
+                    0.5 * 1.20 * CAR_CDA * self.car_speed_ms * self.car_speed_ms + 180.0
+                } else {
+                    0.0
+                };
+                let f_total = f_drag + (brake_torque_car / WHEEL_RADIUS_M);
 
                 // Smooth raised-sine dog-box synchronizer during gear change vs locked driveline
                 if self.shift_sync_timer > 0.0 {
@@ -2900,5 +2908,46 @@ mod tests {
         ctrl.birthday_trigger = true;
         sim.step_sample(&mut ctrl);
         assert!(!sim.snapshot(&ctrl).birthday_active, "Expected second Ctrl+F trigger to cancel playback");
+    }
+
+    #[test]
+    fn track_drag_toggle_adds_aero_load_in_high_gear() {
+        let def = SharedControls::default();
+        assert!(!def.track_drag_enabled, "Default mode should be On Bench (drag disabled)");
+
+        let wheel_to_crank_7 = WHEEL_RADIUS_M / (GEAR_RATIOS[6] * FINAL_DRIVE);
+        let run_case = |drag_on: bool| -> (f64, f64) {
+            let mut sim = EngineSim::new(48_000.0);
+            let mut ctrl = SharedControls::default();
+            sim.quick_start(&mut ctrl);
+            ctrl.bench_mode = BenchMode::TrackManualGearbox;
+            ctrl.requested_gear = 7;
+            ctrl.track_drag_enabled = drag_on;
+            ctrl.throttle = 1.0;
+            sim.omega_rad_s = 17_000.0 * 2.0 * PI / 60.0;
+            sim.car_speed_ms = sim.omega_rad_s * wheel_to_crank_7;
+
+            for _ in 0..48_000 {
+                let (l, r) = sim.step_sample(&mut ctrl);
+                assert!(l.is_finite() && r.is_finite() && l.abs() <= 1.0 && r.abs() <= 1.0);
+            }
+            let snap = sim.snapshot(&ctrl);
+            (snap.rpm, snap.speed_kmh)
+        };
+
+        let (bench_rpm, bench_kmh) = run_case(false);
+        let (track_rpm, track_kmh) = run_case(true);
+        assert!(
+            bench_rpm > track_rpm + 400.0,
+            "Expected On Bench ({:.1} RPM) to spin faster than On Track ({:.1} RPM) under 7th-gear WOT",
+            bench_rpm,
+            track_rpm
+        );
+        assert!(
+            bench_kmh > track_kmh + 8.0,
+            "Expected On Bench ({:.1} km/h) to outpace On Track ({:.1} km/h) without aero/rolling drag",
+            bench_kmh,
+            track_kmh
+        );
     }
 }

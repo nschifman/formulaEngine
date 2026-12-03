@@ -1981,6 +1981,8 @@ fn draw_right_hud(
         draw_diag_card(ui, snap, diag_plot);
         ui.add_space(10.0);
         draw_vitals_strip(ui, snap, ctrl);
+        ui.add_space(8.0);
+        draw_drag_toggle(ui, ctrl);
     });
 }
 
@@ -2398,6 +2400,71 @@ fn draw_vitals_strip(ui: &mut egui::Ui, snap: &TelemetrySnapshot, ctrl: &SharedC
             if *warn { ACCENT_RED } else { TEXT_PRIMARY },
         );
     }
+}
+
+fn draw_drag_toggle(ui: &mut egui::Ui, ctrl: &mut SharedControls) {
+    let strip_w = ui.available_width().max(290.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(strip_w, 30.0), Sense::hover());
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, 5.0, bg_card());
+    p.rect_stroke(rect, 5.0, Stroke::new(1.0_f32, BORDER_SUBTLE));
+
+    let cy = rect.center().y;
+    p.text(
+        Pos2::new(rect.left() + 10.0, cy),
+        Align2::LEFT_CENTER,
+        "LOAD",
+        FontId::proportional(9.5),
+        TEXT_MUTED,
+    );
+
+    let pill_w = 136.0_f32;
+    let pill_h = 20.0_f32;
+    let pill_rect = Rect::from_min_size(
+        Pos2::new(rect.right() - pill_w - 8.0, cy - pill_h * 0.5),
+        Vec2::new(pill_w, pill_h),
+    );
+    p.rect_filled(pill_rect, 3.0, BG_PILL);
+    p.rect_stroke(pill_rect, 3.0, Stroke::new(0.8_f32, BORDER_SUBTLE));
+
+    let half_w = pill_w * 0.5;
+    let bench_rect = Rect::from_min_size(pill_rect.min, Vec2::new(half_w, pill_h));
+    let track_rect = Rect::from_min_size(Pos2::new(pill_rect.left() + half_w, pill_rect.top()), Vec2::new(half_w, pill_h));
+    let bench_resp = ui.interact(bench_rect, ui.id().with("load_on_bench"), Sense::click());
+    let track_resp = ui.interact(track_rect, ui.id().with("load_on_track"), Sense::click());
+    if bench_resp.clicked() {
+        ctrl.track_drag_enabled = false;
+    }
+    if track_resp.clicked() {
+        ctrl.track_drag_enabled = true;
+    }
+    if bench_resp.hovered() || track_resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+
+    if !ctrl.track_drag_enabled {
+        p.rect_filled(bench_rect.shrink(1.0), 2.5, Color32::from_rgb(20, 48, 34));
+    } else {
+        p.rect_filled(track_rect.shrink(1.0), 2.5, Color32::from_rgb(20, 46, 56));
+    }
+
+    let bench_col = if !ctrl.track_drag_enabled {
+        ACCENT_GREEN
+    } else if bench_resp.hovered() {
+        TEXT_PRIMARY
+    } else {
+        TEXT_MUTED
+    };
+    let track_col = if ctrl.track_drag_enabled {
+        ACCENT_CYAN
+    } else if track_resp.hovered() {
+        TEXT_PRIMARY
+    } else {
+        TEXT_MUTED
+    };
+
+    p.text(bench_rect.center(), Align2::CENTER_CENTER, "ON BENCH", FontId::proportional(9.5), bench_col);
+    p.text(track_rect.center(), Align2::CENTER_CENTER, "ON TRACK", FontId::proportional(9.5), track_col);
 }
 
 fn compute_dyno_peaks(snap: &TelemetrySnapshot) -> (f32, f32, f32, f32) {
