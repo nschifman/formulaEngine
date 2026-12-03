@@ -178,15 +178,6 @@ impl FormulaApp {
             if i.key_pressed(egui::Key::N) {
                 ctrl.bench_mode = BenchMode::FreeRev;
             }
-            if i.key_pressed(egui::Key::OpenBracket) {
-                ctrl.rev_limit_rpm = (ctrl.rev_limit_rpm - 500.0).clamp(12_000.0, 20_000.0);
-            }
-            if i.key_pressed(egui::Key::CloseBracket) {
-                ctrl.rev_limit_rpm = (ctrl.rev_limit_rpm + 500.0).clamp(12_000.0, 20_000.0);
-            }
-            if i.key_pressed(egui::Key::L) {
-                ctrl.rev_limiter_enabled = !ctrl.rev_limiter_enabled;
-            }
             if i.key_pressed(egui::Key::Q) {
                 ctrl.coolant_heater_on = true;
                 ctrl.oil_heater_on = true;
@@ -407,7 +398,7 @@ impl eframe::App for FormulaApp {
                 }
 
                 // 5. TOP OPEN-SPACE TACHOMETER & SHIFT LIGHTS (clean, buttonless top bar)
-                draw_top_hud(ui, &painter, full_rect, &snap, &ctrl);
+                draw_top_hud(&painter, full_rect, &snap, &ctrl);
 
                 // 6. LEFT VERTICAL THROTTLE SLIDER + KEYBIND MARKINGS
                 draw_vertical_throttle_slider(
@@ -1741,7 +1732,6 @@ fn build_v10_scene_3d(
 // ============================================================================
 
 fn draw_top_hud(
-    ui: &mut egui::Ui,
     p: &egui::Painter,
     full_rect: Rect,
     snap: &TelemetrySnapshot,
@@ -1751,18 +1741,11 @@ fn draw_top_hud(
     let bar_w = 270.0_f32;
     let bar_left = center_x - bar_w * 0.5;
     let led_y = full_rect.top() + 16.0;
-    let flash_on = ((ui.input(|i| i.time) * 14.0) as i32) % 2 == 0;
     for i in 0..15 {
         let frac = i as f64 / 14.0;
-        let thresh = 13_500.0 + frac * (ctrl.rev_limit_rpm - 13_500.0);
+        let thresh = 13_500.0 + frac * (19_500.0 - 13_500.0);
         let lit = snap.rpm >= thresh;
-        let col = if snap.rev_limiter_active {
-            if flash_on {
-                ACCENT_RED
-            } else {
-                Color32::from_rgb(45, 16, 18)
-            }
-        } else if !lit {
+        let col = if !lit {
             Color32::from_rgb(20, 24, 31)
         } else if i < 5 {
             ACCENT_GREEN
@@ -1794,7 +1777,7 @@ fn draw_top_hud(
         (
             "RPM",
             format!("{:5.0}", snap.rpm),
-            if snap.rev_limiter_active { ACCENT_RED } else { TEXT_PRIMARY },
+            TEXT_PRIMARY,
             center_x - 190.0,
         ),
         ("POWER", format!("{:3.0} BHP", snap.power_bhp.max(0.0)), ACCENT_GREEN, center_x - 95.0),
@@ -1815,8 +1798,6 @@ fn draw_top_hud(
         ("DETONATION", ACCENT_RED)
     } else if snap.valve_float_active {
         ("VALVE FLOAT", ACCENT_AMBER)
-    } else if snap.rev_limiter_active {
-        ("REV LIMIT", ACCENT_RED)
     } else if snap.birthday_active {
         ("HAPPY BDAY", ACCENT_AMBER)
     } else if snap.gear > 0 && snap.torque_nm < -12.0 && ctrl.throttle < 0.03 {
@@ -2000,8 +1981,6 @@ fn draw_right_hud(
         draw_diag_card(ui, snap, diag_plot);
         ui.add_space(10.0);
         draw_vitals_strip(ui, snap, ctrl);
-        ui.add_space(10.0);
-        draw_rev_limiter_card(ui, snap, ctrl);
     });
 }
 
@@ -2119,15 +2098,6 @@ fn draw_dyno_card(ui: &mut egui::Ui, snap: &TelemetrySnapshot, ctrl: &mut Shared
             Stroke::new(0.6_f32, Color32::from_rgb(20, 24, 32)),
         );
         p.text(Pos2::new(x, pad.bottom() + 5.0), Align2::CENTER_TOP, lbl, FontId::proportional(9.0), TEXT_MUTED);
-    }
-
-    if ctrl.rev_limiter_enabled {
-        let lim_nx = ((ctrl.rev_limit_rpm as f32 - DYNO_MIN_RPM as f32) / rpm_span).clamp(0.0, 1.0);
-        let lim_x = pad.left() + lim_nx * pad.width();
-        p.line_segment(
-            [Pos2::new(lim_x, pad.top()), Pos2::new(lim_x, pad.bottom())],
-            Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(212, 74, 74, 130)),
-        );
     }
 
     // Gather smoothed recorded data samples (rpm, bhp, nm)
@@ -2428,97 +2398,6 @@ fn draw_vitals_strip(ui: &mut egui::Ui, snap: &TelemetrySnapshot, ctrl: &SharedC
             if *warn { ACCENT_RED } else { TEXT_PRIMARY },
         );
     }
-}
-
-fn draw_rev_limiter_card(ui: &mut egui::Ui, snap: &TelemetrySnapshot, ctrl: &mut SharedControls) {
-    let w = ui.available_width().max(290.0);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 38.0), Sense::hover());
-    let p = ui.painter_at(rect);
-    p.rect_filled(rect, 5.0, bg_card());
-    p.rect_stroke(rect, 5.0, Stroke::new(1.0_f32, BORDER_SUBTLE));
-
-    let cy = rect.center().y;
-    let tog_rect = Rect::from_center_size(Pos2::new(rect.left() + 34.0, cy), Vec2::new(50.0, 20.0));
-    let tog_resp = ui.interact(tog_rect, ui.id().with("rev_lim_toggle"), Sense::click());
-    if tog_resp.clicked() {
-        ctrl.rev_limiter_enabled = !ctrl.rev_limiter_enabled;
-    }
-    let (tog_bg, tog_col, tog_txt) = if !ctrl.rev_limiter_enabled {
-        (BG_PILL, TEXT_MUTED, "LIM OFF")
-    } else if snap.rev_limiter_active {
-        (Color32::from_rgb(76, 22, 26), ACCENT_RED, "LIM ON")
-    } else {
-        (Color32::from_rgb(20, 48, 34), ACCENT_GREEN, "LIM ON")
-    };
-    p.rect_filled(tog_rect, 3.0, tog_bg);
-    p.rect_stroke(tog_rect, 3.0, Stroke::new(0.8_f32, BORDER_SUBTLE));
-    p.text(tog_rect.center(), Align2::CENTER_CENTER, tog_txt, FontId::proportional(9.5), tog_col);
-
-    let dec_rect = Rect::from_center_size(Pos2::new(rect.right() - 80.0, cy), Vec2::new(18.0, 20.0));
-    let inc_rect = Rect::from_center_size(Pos2::new(rect.right() - 18.0, cy), Vec2::new(18.0, 20.0));
-    let dec_resp = ui.interact(dec_rect, ui.id().with("rev_lim_dec"), Sense::click());
-    let inc_resp = ui.interact(inc_rect, ui.id().with("rev_lim_inc"), Sense::click());
-    if dec_resp.clicked() {
-        ctrl.rev_limiter_enabled = true;
-        ctrl.rev_limit_rpm = (ctrl.rev_limit_rpm - 500.0).clamp(12_000.0, 20_000.0);
-    }
-    if inc_resp.clicked() {
-        ctrl.rev_limiter_enabled = true;
-        ctrl.rev_limit_rpm = (ctrl.rev_limit_rpm + 500.0).clamp(12_000.0, 20_000.0);
-    }
-    p.rect_filled(dec_rect, 3.0, BG_PILL);
-    p.rect_filled(inc_rect, 3.0, BG_PILL);
-    p.text(dec_rect.center(), Align2::CENTER_CENTER, "-", FontId::proportional(12.0), if dec_resp.hovered() { TEXT_PRIMARY } else { TEXT_MUTED });
-    p.text(inc_rect.center(), Align2::CENTER_CENTER, "+", FontId::proportional(12.0), if inc_resp.hovered() { TEXT_PRIMARY } else { TEXT_MUTED });
-
-    let val_txt = if ctrl.rev_limiter_enabled {
-        format!("{:.1}k", ctrl.rev_limit_rpm * 0.001)
-    } else {
-        "OFF".to_string()
-    };
-    let val_col = if snap.rev_limiter_active {
-        ACCENT_RED
-    } else if ctrl.rev_limiter_enabled {
-        TEXT_PRIMARY
-    } else {
-        TEXT_MUTED
-    };
-    p.text(Pos2::new(rect.right() - 49.0, cy), Align2::CENTER_CENTER, val_txt, FontId::proportional(11.0), val_col);
-
-    let track_rect = Rect::from_min_max(
-        Pos2::new(rect.left() + 68.0, cy - 2.5),
-        Pos2::new(rect.right() - 96.0, cy + 2.5),
-    );
-    let hit_rect = track_rect.expand2(Vec2::new(4.0, 9.0));
-    let track_resp = ui.interact(hit_rect, ui.id().with("rev_lim_slider"), Sense::click_and_drag());
-    if track_resp.clicked() || track_resp.dragged() {
-        if let Some(pos) = ui.ctx().input(|i| i.pointer.interact_pos()) {
-            let norm = ((pos.x - track_rect.left()) / track_rect.width()).clamp(0.0, 1.0);
-            let raw_rpm = 12_000.0 + (norm as f64) * 8_000.0;
-            ctrl.rev_limit_rpm = ((raw_rpm / 250.0).round() * 250.0).clamp(12_000.0, 20_000.0);
-            ctrl.rev_limiter_enabled = true;
-        }
-    }
-    if track_resp.hovered() {
-        ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
-    }
-
-    p.rect_filled(track_rect, 2.5, BG_PILL);
-    p.rect_stroke(track_rect, 2.5, Stroke::new(0.8_f32, BORDER_SUBTLE));
-    let frac = ((ctrl.rev_limit_rpm - 12_000.0) / 8_000.0).clamp(0.0, 1.0) as f32;
-    let knob_x = track_rect.left() + frac * track_rect.width();
-    let fill_col = if !ctrl.rev_limiter_enabled {
-        Color32::from_rgb(54, 60, 72)
-    } else if snap.rev_limiter_active {
-        ACCENT_RED
-    } else {
-        ACCENT_GREEN
-    };
-    let fill_rect = Rect::from_min_max(track_rect.min, Pos2::new(knob_x, track_rect.max.y));
-    if fill_rect.width() > 1.0 {
-        p.rect_filled(fill_rect, 2.5, fill_col);
-    }
-    p.circle_filled(Pos2::new(knob_x, cy), 4.8, if ctrl.rev_limiter_enabled { TEXT_PRIMARY } else { TEXT_MUTED });
 }
 
 fn compute_dyno_peaks(snap: &TelemetrySnapshot) -> (f32, f32, f32, f32) {
