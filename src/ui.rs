@@ -11,20 +11,24 @@ use crate::sim::{
     TelemetrySnapshot, V_ANGLE_DEG,
 };
 
-// Pure Obsidian Black Palette
-const BG_CANVAS: Color32 = Color32::from_rgb(5, 6, 8);
-const BG_PILL: Color32 = Color32::from_rgb(14, 17, 23);
-const BORDER_SUBTLE: Color32 = Color32::from_rgb(28, 33, 42);
-const TEXT_PRIMARY: Color32 = Color32::from_rgb(228, 232, 240);
-const TEXT_MUTED: Color32 = Color32::from_rgb(118, 126, 142);
-const ACCENT_GREEN: Color32 = Color32::from_rgb(72, 188, 120);
-const ACCENT_AMBER: Color32 = Color32::from_rgb(222, 158, 62);
-const ACCENT_RED: Color32 = Color32::from_rgb(212, 74, 74);
-const ACCENT_CYAN: Color32 = Color32::from_rgb(92, 180, 230);
+// 2000s F1 Telemetry Workstation Palette (Machined Gunmetal & Phosphor CRT/LCD)
+const BG_CANVAS: Color32 = Color32::from_rgb(7, 10, 14);
+const BG_WELL: Color32 = Color32::from_rgb(5, 9, 13);
+const BG_HEADER: Color32 = Color32::from_rgb(20, 26, 35);
+const BG_PILL: Color32 = Color32::from_rgb(16, 21, 29);
+const BORDER_SUBTLE: Color32 = Color32::from_rgb(34, 43, 56);
+const BORDER_HI: Color32 = Color32::from_rgb(56, 69, 88);
+const BORDER_LO: Color32 = Color32::from_rgb(8, 11, 16);
+const TEXT_PRIMARY: Color32 = Color32::from_rgb(230, 238, 246);
+const TEXT_MUTED: Color32 = Color32::from_rgb(118, 132, 150);
+const ACCENT_GREEN: Color32 = Color32::from_rgb(62, 214, 128);
+const ACCENT_AMBER: Color32 = Color32::from_rgb(238, 166, 52);
+const ACCENT_RED: Color32 = Color32::from_rgb(228, 72, 68);
+const ACCENT_CYAN: Color32 = Color32::from_rgb(68, 198, 242);
 
 #[inline]
 fn bg_card() -> Color32 {
-    Color32::from_rgba_unmultiplied(10, 12, 17, 205)
+    Color32::from_rgba_unmultiplied(12, 16, 22, 228)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -100,36 +104,55 @@ impl FormulaApp {
         }
         self.visuals_applied = true;
 
-        // Replace default programmer font with DIN 1451 (Bahnschrift) / Segoe UI motorsport typeface
+        // Replace default programmer fonts with DIN/Tahoma proportional + Consolas tabular monospace
+        let mut fonts = egui::FontDefinitions::default();
+        let mut loaded_custom = false;
         if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\bahnschrift.ttf")
+            .or_else(|_| std::fs::read(r"C:\Windows\Fonts\tahoma.ttf"))
             .or_else(|_| std::fs::read(r"C:\Windows\Fonts\segoeui.ttf"))
         {
-            let mut fonts = egui::FontDefinitions::default();
             fonts
                 .font_data
                 .insert("din".to_owned(), egui::FontData::from_owned(bytes));
             if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
                 fam.insert(0, "din".to_owned());
             }
+            loaded_custom = true;
+        }
+        if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\consola.ttf")
+            .or_else(|_| std::fs::read(r"C:\Windows\Fonts\lucon.ttf"))
+            .or_else(|_| std::fs::read(r"C:\Windows\Fonts\cour.ttf"))
+        {
+            fonts
+                .font_data
+                .insert("mono".to_owned(), egui::FontData::from_owned(bytes));
             if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
-                fam.insert(0, "din".to_owned());
+                fam.insert(0, "mono".to_owned());
             }
+            loaded_custom = true;
+        }
+        if loaded_custom {
             ctx.set_fonts(fonts);
         }
 
         let mut style = (*ctx.style()).clone();
         style.visuals.window_fill = BG_CANVAS;
         style.visuals.panel_fill = BG_CANVAS;
-        style.visuals.extreme_bg_color = BG_CANVAS;
+        style.visuals.extreme_bg_color = BG_WELL;
         style.visuals.faint_bg_color = BG_PILL;
         style.visuals.widgets.noninteractive.bg_fill = Color32::TRANSPARENT;
         style.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
+        style.visuals.widgets.noninteractive.rounding = Rounding::ZERO;
         style.visuals.widgets.inactive.bg_fill = BG_PILL;
         style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
-        style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(24, 29, 38);
-        style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(56, 65, 82));
-        style.visuals.widgets.active.bg_fill = Color32::from_rgb(34, 41, 54);
-        style.visuals.selection.bg_fill = Color32::from_rgb(28, 66, 48);
+        style.visuals.widgets.inactive.rounding = Rounding::ZERO;
+        style.visuals.widgets.hovered.bg_fill = BG_HEADER;
+        style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, BORDER_HI);
+        style.visuals.widgets.hovered.rounding = Rounding::ZERO;
+        style.visuals.widgets.active.bg_fill = Color32::from_rgb(30, 38, 50);
+        style.visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT_CYAN);
+        style.visuals.widgets.active.rounding = Rounding::ZERO;
+        style.visuals.selection.bg_fill = Color32::from_rgb(24, 58, 44);
         style.visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT_GREEN);
         style.spacing.item_spacing = Vec2::new(6.0, 4.0);
         ctx.set_style(style);
@@ -245,6 +268,7 @@ impl eframe::App for FormulaApp {
             .show(ctx, |ui| {
                 let full_rect = ui.max_rect();
                 let painter = ui.painter_at(full_rect);
+                draw_viewport_backdrop(&painter, full_rect, 58.0, 24.0);
 
                 let arena_center = Pos2::new(
                     full_rect.left() + full_rect.width() * 0.45,
@@ -294,8 +318,8 @@ impl eframe::App for FormulaApp {
 
                 let right_w = 332.0_f32;
                 let right_hud_rect = Rect::from_min_max(
-                    Pos2::new(full_rect.right() - right_w - 18.0, full_rect.top() + 74.0),
-                    Pos2::new(full_rect.right() - 18.0, full_rect.bottom() - 20.0),
+                    Pos2::new(full_rect.right() - right_w - 18.0, full_rect.top() + 68.0),
+                    Pos2::new(full_rect.right() - 18.0, full_rect.bottom() - 32.0),
                 );
 
                 let pointer_pos = ctx.input(|i| i.pointer.interact_pos());
@@ -449,8 +473,8 @@ impl eframe::App for FormulaApp {
                 // 7. RIGHT-SIDE CLEAN TELEMETRY GRAPHS
                 draw_right_hud(ui, right_hud_rect, &snap, &mut ctrl, &mut self.diag_plot);
 
-                // 8. SINGLE CLEAN BOTTOM-CENTER INTERACTIVE GUIDE / PART PROMPT
-                draw_footer_prompt(&painter, arena_center.x, full_rect.bottom() - 14.0, &snap, &ctrl, active_highlight);
+                // 8. DOCKED BOTTOM TELEMETRY STATUS RAIL
+                draw_footer_prompt(&painter, full_rect, &snap, &ctrl, active_highlight);
             });
 
         let ui_changed_mode = ctrl.bench_mode != orig_mode;
@@ -2178,8 +2202,131 @@ fn push_wireframe_f1_car(
 }
 
 // ============================================================================
-// OPEN-SPACE MINIMAL HUD ELEMENTS
+// 2000s F1 TELEMETRY INSTRUMENTATION & PRECISION HARDWARE PRIMITIVES
 // ============================================================================
+
+#[inline]
+fn draw_bevel_panel(p: &egui::Painter, rect: Rect, fill: Color32) {
+    p.rect_filled(rect, Rounding::ZERO, fill);
+    p.line_segment([rect.left_top(), rect.right_top()], Stroke::new(1.0_f32, BORDER_HI));
+    p.line_segment([rect.left_top(), rect.left_bottom()], Stroke::new(1.0_f32, BORDER_HI));
+    p.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(1.0_f32, BORDER_LO));
+    p.line_segment([rect.right_top(), rect.right_bottom()], Stroke::new(1.0_f32, BORDER_LO));
+}
+
+#[inline]
+fn draw_inset_well(p: &egui::Painter, rect: Rect, fill: Color32) {
+    p.rect_filled(rect, Rounding::ZERO, fill);
+    p.line_segment([rect.left_top(), rect.right_top()], Stroke::new(1.0_f32, BORDER_LO));
+    p.line_segment([rect.left_top(), rect.left_bottom()], Stroke::new(1.0_f32, BORDER_LO));
+    p.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(1.0_f32, BORDER_HI));
+    p.line_segment([rect.right_top(), rect.right_bottom()], Stroke::new(1.0_f32, BORDER_HI));
+}
+
+fn draw_hw_button(
+    p: &egui::Painter,
+    rect: Rect,
+    label: &str,
+    active: bool,
+    hovered: bool,
+    led_col: Option<Color32>,
+) {
+    if active {
+        draw_inset_well(p, rect, Color32::from_rgb(12, 18, 25));
+    } else {
+        draw_bevel_panel(p, rect, if hovered { BG_HEADER } else { BG_PILL });
+    }
+    if let Some(col) = led_col {
+        let led_rect = Rect::from_center_size(
+            Pos2::new(rect.left() + 6.5, rect.center().y),
+            Vec2::new(3.0, 7.0),
+        );
+        p.rect_filled(led_rect, Rounding::ZERO, col);
+        if active {
+            p.line_segment(
+                [led_rect.left_top(), led_rect.right_top()],
+                Stroke::new(1.0_f32, tint_mix(col, Color32::WHITE, 0.45)),
+            );
+        }
+    }
+    let txt_x = if led_col.is_some() {
+        rect.center().x + 3.0
+    } else {
+        rect.center().x
+    };
+    let txt_col = if active || hovered { TEXT_PRIMARY } else { TEXT_MUTED };
+    p.text(
+        Pos2::new(txt_x, rect.center().y),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::monospace(9.5),
+        txt_col,
+    );
+}
+
+fn draw_module_header(p: &egui::Painter, card_rect: Rect, tag: &str, title: &str) -> Rect {
+    let hdr = Rect::from_min_max(
+        Pos2::new(card_rect.left() + 1.0, card_rect.top() + 1.0),
+        Pos2::new(card_rect.right() - 1.0, card_rect.top() + 21.0),
+    );
+    p.rect_filled(hdr, Rounding::ZERO, BG_HEADER);
+    p.rect_filled(
+        Rect::from_min_size(Pos2::new(hdr.left() + 6.0, hdr.center().y - 5.0), Vec2::new(2.0, 10.0)),
+        Rounding::ZERO,
+        ACCENT_CYAN,
+    );
+    p.text(
+        Pos2::new(hdr.left() + 12.0, hdr.center().y),
+        Align2::LEFT_CENTER,
+        tag,
+        FontId::monospace(9.0),
+        TEXT_MUTED,
+    );
+    p.text(
+        Pos2::new(hdr.left() + 48.0, hdr.center().y),
+        Align2::LEFT_CENTER,
+        title,
+        FontId::proportional(10.5),
+        TEXT_PRIMARY,
+    );
+    p.line_segment([hdr.left_bottom(), hdr.right_bottom()], Stroke::new(1.0_f32, BORDER_LO));
+    p.line_segment(
+        [Pos2::new(hdr.left(), hdr.bottom() + 1.0), Pos2::new(hdr.right(), hdr.bottom() + 1.0)],
+        Stroke::new(1.0_f32, BORDER_SUBTLE),
+    );
+    hdr
+}
+
+fn draw_viewport_backdrop(p: &egui::Painter, full_rect: Rect, top_h: f32, bottom_h: f32) {
+    let vp = Rect::from_min_max(
+        Pos2::new(full_rect.left() + 12.0, full_rect.top() + top_h + 10.0),
+        Pos2::new(full_rect.right() - 12.0, full_rect.bottom() - bottom_h - 10.0),
+    );
+    let cross_stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(70, 130, 175, 16));
+    let step = 64.0_f32;
+    let mut x = vp.left() + step;
+    while x < vp.right() - 16.0 {
+        let mut y = vp.top() + step * 0.5;
+        while y < vp.bottom() - 16.0 {
+            p.line_segment([Pos2::new(x - 3.0, y), Pos2::new(x + 3.0, y)], cross_stroke);
+            p.line_segment([Pos2::new(x, y - 3.0), Pos2::new(x, y + 3.0)], cross_stroke);
+            y += step;
+        }
+        x += step;
+    }
+
+    let br_col = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(68, 198, 242, 48));
+    let arm = 12.0_f32;
+    // Top-left, Top-right, Bottom-left, Bottom-right calibration brackets
+    p.line_segment([vp.left_top(), Pos2::new(vp.left() + arm, vp.top())], br_col);
+    p.line_segment([vp.left_top(), Pos2::new(vp.left(), vp.top() + arm)], br_col);
+    p.line_segment([vp.right_top(), Pos2::new(vp.right() - arm, vp.top())], br_col);
+    p.line_segment([vp.right_top(), Pos2::new(vp.right(), vp.top() + arm)], br_col);
+    p.line_segment([vp.left_bottom(), Pos2::new(vp.left() + arm, vp.bottom())], br_col);
+    p.line_segment([vp.left_bottom(), Pos2::new(vp.left(), vp.bottom() - arm)], br_col);
+    p.line_segment([vp.right_bottom(), Pos2::new(vp.right() - arm, vp.bottom())], br_col);
+    p.line_segment([vp.right_bottom(), Pos2::new(vp.right(), vp.bottom() - arm)], br_col);
+}
 
 fn draw_top_hud(
     p: &egui::Painter,
@@ -2187,16 +2334,54 @@ fn draw_top_hud(
     snap: &TelemetrySnapshot,
     ctrl: &SharedControls,
 ) {
-    let center_x = full_rect.center().x;
-    let bar_w = 270.0_f32;
-    let bar_left = center_x - bar_w * 0.5;
-    let led_y = full_rect.top() + 16.0;
+    let top_bar = Rect::from_min_max(full_rect.min, Pos2::new(full_rect.right(), full_rect.top() + 58.0));
+    p.rect_filled(top_bar, Rounding::ZERO, Color32::from_rgba_unmultiplied(11, 15, 21, 240));
+    p.line_segment(
+        [Pos2::new(top_bar.left(), top_bar.bottom() - 1.0), Pos2::new(top_bar.right(), top_bar.bottom() - 1.0)],
+        Stroke::new(1.0_f32, BORDER_HI),
+    );
+    p.line_segment([top_bar.left_bottom(), top_bar.right_bottom()], Stroke::new(1.0_f32, BORDER_LO));
+
+    // Top-left unit serial & spec plate
+    p.rect_filled(
+        Rect::from_min_size(Pos2::new(top_bar.left() + 16.0, top_bar.top() + 14.0), Vec2::new(3.0, 14.0)),
+        Rounding::ZERO,
+        ACCENT_CYAN,
+    );
+    p.rect_filled(
+        Rect::from_min_size(Pos2::new(top_bar.left() + 16.0, top_bar.top() + 30.0), Vec2::new(3.0, 14.0)),
+        Rounding::ZERO,
+        ACCENT_AMBER,
+    );
+    p.text(
+        Pos2::new(top_bar.left() + 25.0, top_bar.top() + 13.0),
+        Align2::LEFT_TOP,
+        "F1 V10 // 3.0L",
+        FontId::proportional(13.5),
+        TEXT_PRIMARY,
+    );
+    p.text(
+        Pos2::new(top_bar.left() + 25.0, top_bar.top() + 31.0),
+        Align2::LEFT_TOP,
+        "SPEC-04  90° NA",
+        FontId::monospace(9.0),
+        TEXT_MUTED,
+    );
+
+    // Center recessed 15-LED shift light trough
+    let center_x = top_bar.center().x;
+    let trough = Rect::from_min_max(
+        Pos2::new(center_x - 122.0, top_bar.top() + 7.0),
+        Pos2::new(center_x + 122.0, top_bar.top() + 19.0),
+    );
+    draw_inset_well(p, trough, BG_WELL);
+    let bar_left = center_x - 118.0;
     for i in 0..15 {
         let frac = i as f64 / 14.0;
         let thresh = 13_500.0 + frac * (19_500.0 - 13_500.0);
         let lit = snap.rpm >= thresh;
         let col = if !lit {
-            Color32::from_rgb(20, 24, 31)
+            Color32::from_rgb(15, 21, 28)
         } else if i < 5 {
             ACCENT_GREEN
         } else if i < 10 {
@@ -2204,10 +2389,17 @@ fn draw_top_hud(
         } else {
             ACCENT_CYAN
         };
-        let seg = Rect::from_min_size(Pos2::new(bar_left + i as f32 * 18.2, led_y), Vec2::new(14.0, 6.0));
-        p.rect_filled(seg, Rounding::same(1.0), col);
+        let seg = Rect::from_min_size(Pos2::new(bar_left + i as f32 * 15.9, trough.top() + 2.0), Vec2::new(13.0, 8.0));
+        p.rect_filled(seg, Rounding::ZERO, col);
+        if lit {
+            p.line_segment(
+                [seg.left_top(), seg.right_top()],
+                Stroke::new(1.0_f32, tint_mix(col, Color32::WHITE, 0.35)),
+            );
+        }
     }
 
+    // Tabular monospace primary telemetry columns + recessed GEAR LCD well
     let gear_str = if snap.gear == 0 {
         "N".to_string()
     } else {
@@ -2223,24 +2415,31 @@ fn draw_top_hud(
     } else {
         format!("{:+.0} Nm", snap.torque_nm)
     };
-    let cols: [(&str, String, Color32, f32); 5] = [
-        (
-            "RPM",
-            format!("{:5.0}", snap.rpm),
-            TEXT_PRIMARY,
-            center_x - 190.0,
-        ),
-        ("POWER", format!("{:3.0} BHP", snap.power_bhp.max(0.0)), ACCENT_GREEN, center_x - 95.0),
-        ("TORQUE", torque_str, torque_col, center_x + 5.0),
-        ("GEAR", gear_str, ACCENT_CYAN, center_x + 95.0),
-        ("SPEED", format!("{:3.0} km/h", snap.speed_kmh), TEXT_PRIMARY, center_x + 175.0),
+    let cols: [(&str, String, Color32, f32, bool); 5] = [
+        ("RPM", format!("{:5.0}", snap.rpm), TEXT_PRIMARY, center_x - 185.0, false),
+        ("POWER", format!("{:3.0} BHP", snap.power_bhp.max(0.0)), ACCENT_GREEN, center_x - 92.0, false),
+        ("TORQUE", torque_str, torque_col, center_x + 4.0, false),
+        ("GEAR", gear_str, if snap.gear == 0 { ACCENT_AMBER } else { ACCENT_CYAN }, center_x + 96.0, true),
+        ("SPEED", format!("{:3.0} km/h", snap.speed_kmh), TEXT_PRIMARY, center_x + 178.0, false),
     ];
-    for (lbl, val, c, x) in &cols {
-        p.text(Pos2::new(*x, led_y + 13.0), Align2::CENTER_TOP, *lbl, FontId::proportional(10.0), TEXT_MUTED);
-        p.text(Pos2::new(*x, led_y + 25.0), Align2::CENTER_TOP, val, FontId::proportional(17.5), *c);
+    for &div_x in &[center_x - 138.0, center_x - 44.0, center_x + 54.0, center_x + 134.0] {
+        p.line_segment(
+            [Pos2::new(div_x, top_bar.top() + 24.0), Pos2::new(div_x, top_bar.bottom() - 6.0)],
+            Stroke::new(1.0_f32, BORDER_SUBTLE),
+        );
+    }
+    for (lbl, val, c, x, is_gear) in &cols {
+        p.text(Pos2::new(*x, top_bar.top() + 22.0), Align2::CENTER_TOP, *lbl, FontId::monospace(8.5), TEXT_MUTED);
+        if *is_gear {
+            let gear_well = Rect::from_center_size(Pos2::new(*x, top_bar.top() + 42.5), Vec2::new(30.0, 20.0));
+            draw_inset_well(p, gear_well, BG_WELL);
+            p.text(gear_well.center(), Align2::CENTER_CENTER, val, FontId::monospace(14.5), *c);
+        } else {
+            p.text(Pos2::new(*x, top_bar.top() + 34.0), Align2::CENTER_TOP, val, FontId::monospace(14.5), *c);
+        }
     }
 
-    // Subtle status badge top-right
+    // Top-right recessed annunciator lamp
     let min_temp = snap.coolant_temp_c.min(snap.oil_temp_c);
     let (st_txt, st_col) = if snap.cold_seized {
         ("COLD SEIZED", ACCENT_RED)
@@ -2257,27 +2456,29 @@ fn draw_top_hud(
     } else if ctrl.starter_active {
         ("CRANKING", ACCENT_AMBER)
     } else if min_temp >= 60.0 && ctrl.n2_pressure_bar >= 100.0 && ctrl.armed() {
-        ("READY TO CRANK", ACCENT_GREEN)
+        ("READY", ACCENT_GREEN)
     } else if ctrl.preheat_on() && min_temp < 60.0 {
-        ("WARMING FLUIDS", ACCENT_AMBER)
+        ("PRE-HEAT", ACCENT_AMBER)
     } else {
         ("OFFLINE", TEXT_MUTED)
     };
-    p.text(
-        Pos2::new(full_rect.right() - 22.0, full_rect.top() + 22.0),
-        Align2::RIGHT_TOP,
-        st_txt,
-        FontId::proportional(12.5),
-        st_col,
+    let lamp_well = Rect::from_min_max(
+        Pos2::new(top_bar.right() - 148.0, top_bar.top() + 17.0),
+        Pos2::new(top_bar.right() - 16.0, top_bar.top() + 41.0),
     );
-
-    // Top-left minimal engine title
+    draw_inset_well(p, lamp_well, BG_WELL);
+    let led_sq = Rect::from_center_size(Pos2::new(lamp_well.left() + 11.0, lamp_well.center().y), Vec2::new(6.0, 6.0));
+    p.rect_filled(led_sq, Rounding::ZERO, st_col);
+    p.line_segment(
+        [led_sq.left_top(), led_sq.right_top()],
+        Stroke::new(1.0_f32, tint_mix(st_col, Color32::WHITE, 0.35)),
+    );
     p.text(
-        Pos2::new(full_rect.left() + 26.0, full_rect.top() + 20.0),
-        Align2::LEFT_TOP,
-        "F1 3.0L V10",
-        FontId::proportional(15.0),
-        TEXT_PRIMARY,
+        Pos2::new(lamp_well.left() + 22.0, lamp_well.center().y),
+        Align2::LEFT_CENTER,
+        st_txt,
+        FontId::monospace(10.5),
+        st_col,
     );
 }
 
@@ -2291,10 +2492,10 @@ fn draw_vertical_throttle_slider(
     dragging_bar: &mut bool,
 ) {
     p.text(
-        Pos2::new(bar_rect.left(), bar_rect.top() - 16.0),
+        Pos2::new(bar_rect.left(), bar_rect.top() - 10.0),
         Align2::LEFT_BOTTOM,
-        format!("THROTTLE {:3.0}%", ctrl.throttle * 100.0),
-        FontId::proportional(11.5),
+        format!("TPS {:3.0}%", ctrl.throttle * 100.0),
+        FontId::monospace(11.0),
         TEXT_PRIMARY,
     );
 
@@ -2315,71 +2516,111 @@ fn draw_vertical_throttle_slider(
         ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
     }
 
-    p.rect_filled(bar_rect, 3.0, BG_PILL);
-    p.rect_stroke(bar_rect, 3.0, Stroke::new(1.0_f32, BORDER_SUBTLE));
+    draw_inset_well(p, bar_rect, BG_WELL);
 
-    let req_h = (ctrl.throttle as f32) * bar_rect.height();
-    let eff_h = (snap.effective_throttle as f32) * bar_rect.height();
+    // 20 discrete segmented LED bar blocks inside recessed potentiometer well
+    let inner = bar_rect.shrink(3.0);
+    let segs = 20usize;
+    let slot_h = inner.height() / segs as f32;
+    let lit_segs = ((ctrl.throttle as f32) * segs as f32).round() as usize;
+    for s in 0..segs {
+        let seg_top = inner.bottom() - (s + 1) as f32 * slot_h + 1.0;
+        let seg_bot = inner.bottom() - s as f32 * slot_h - 1.0;
+        if seg_bot <= seg_top {
+            continue;
+        }
+        let seg_r = Rect::from_min_max(
+            Pos2::new(inner.left(), seg_top),
+            Pos2::new(inner.right() - 4.0, seg_bot),
+        );
+        let col = if s >= lit_segs {
+            Color32::from_rgb(13, 18, 25)
+        } else if s < 14 {
+            ACCENT_GREEN
+        } else if s < 18 {
+            ACCENT_AMBER
+        } else {
+            ACCENT_CYAN
+        };
+        p.rect_filled(seg_r, Rounding::ZERO, col);
+    }
+
+    // Thin right-edge cyan bar showing actual ECU effective_throttle
+    let eff_h = (snap.effective_throttle as f32) * inner.height();
     if eff_h > 1.0 {
-        let eff_rect = Rect::from_min_max(
-            Pos2::new(bar_rect.left() + 2.0, bar_rect.bottom() - eff_h),
-            Pos2::new(bar_rect.right() - 2.0, bar_rect.bottom()),
+        let eff_r = Rect::from_min_max(
+            Pos2::new(inner.right() - 2.5, inner.bottom() - eff_h),
+            Pos2::new(inner.right(), inner.bottom()),
         );
-        p.rect_filled(eff_rect, 2.0, Color32::from_rgba_unmultiplied(92, 180, 230, 50));
-    }
-    if req_h > 1.0 {
-        let req_rect = Rect::from_min_max(
-            Pos2::new(bar_rect.left() + 3.0, bar_rect.bottom() - req_h),
-            Pos2::new(bar_rect.right() - 3.0, bar_rect.bottom() - 2.0),
-        );
-        p.rect_filled(req_rect, 2.0, ACCENT_GREEN);
+        p.rect_filled(eff_r, Rounding::ZERO, Color32::from_rgba_unmultiplied(68, 198, 242, 165));
     }
 
+    // Machined beveled metallic fader thumb
+    let req_h = (ctrl.throttle as f32) * bar_rect.height();
     let handle_y = bar_rect.bottom() - req_h;
+    let cap = Rect::from_center_size(
+        Pos2::new(bar_rect.center().x, handle_y),
+        Vec2::new(bar_rect.width() + 8.0, 6.0),
+    );
+    draw_bevel_panel(p, cap, BG_HEADER);
     p.line_segment(
-        [Pos2::new(bar_rect.left() - 3.0, handle_y), Pos2::new(bar_rect.right() + 3.0, handle_y)],
-        Stroke::new(2.5_f32, TEXT_PRIMARY),
+        [Pos2::new(cap.left() + 2.0, handle_y), Pos2::new(cap.right() - 2.0, handle_y)],
+        Stroke::new(1.0_f32, TEXT_PRIMARY),
     );
 
+    // Calibrated vernier graduation ticks (5% minor, 25% major with labels)
+    for step in 0..=20 {
+        let frac = step as f32 / 20.0;
+        let ty = bar_rect.bottom() - frac * bar_rect.height();
+        let major = step % 5 == 0;
+        let tick_w = if major { 9.0 } else { 4.0 };
+        p.line_segment(
+            [Pos2::new(bar_rect.right() + 2.0, ty), Pos2::new(bar_rect.right() + 2.0 + tick_w, ty)],
+            Stroke::new(1.0_f32, if major { BORDER_HI } else { BORDER_SUBTLE }),
+        );
+    }
+
     let marks = [
-        (1.00_f32, "100%  [SPACE]", ACCENT_GREEN),
-        (0.75_f32, "75%   [W / ↑]", TEXT_MUTED),
+        (1.00_f32, "100% [SPC]", ACCENT_GREEN),
+        (0.75_f32, "75%  [W/↑]", TEXT_MUTED),
         (0.50_f32, "50%", TEXT_MUTED),
-        (0.25_f32, "25%   [S / ↓]", TEXT_MUTED),
-        (0.00_f32, "0%    Idle", TEXT_MUTED),
+        (0.25_f32, "25%  [S/↓]", TEXT_MUTED),
+        (0.00_f32, "0%   IDLE", TEXT_MUTED),
     ];
     for &(frac, label, col) in &marks {
         let ty = bar_rect.bottom() - frac * bar_rect.height();
-        p.line_segment(
-            [Pos2::new(bar_rect.right() + 2.0, ty), Pos2::new(bar_rect.right() + 9.0, ty)],
-            Stroke::new(1.0_f32, BORDER_SUBTLE),
-        );
         p.text(
-            Pos2::new(bar_rect.right() + 13.0, ty),
+            Pos2::new(bar_rect.right() + 14.0, ty),
             Align2::LEFT_CENTER,
             label,
-            FontId::proportional(10.5),
+            FontId::monospace(9.5),
             col,
         );
     }
 
     p.text(
-        Pos2::new(bar_rect.left(), bar_rect.bottom() + 18.0),
+        Pos2::new(bar_rect.left(), bar_rect.bottom() + 14.0),
         Align2::LEFT_TOP,
-        "[Z/X] Shift  •  [N] Neutral  •  [Q] Start  •  [ESC] Reset",
-        FontId::proportional(10.5),
-        Color32::from_rgb(102, 110, 125),
+        "[Z/X] SHIFT  [N] NEUT  [Q] START  [ESC] RST",
+        FontId::monospace(9.5),
+        TEXT_MUTED,
     );
 }
 
 fn draw_footer_prompt(
     p: &egui::Painter,
-    center_x: f32,
-    y: f32,
+    full_rect: Rect,
     snap: &TelemetrySnapshot,
     ctrl: &SharedControls,
     highlight: EnginePart,
 ) {
+    let rail = Rect::from_min_max(
+        Pos2::new(full_rect.left(), full_rect.bottom() - 24.0),
+        full_rect.right_bottom(),
+    );
+    p.rect_filled(rail, Rounding::ZERO, Color32::from_rgba_unmultiplied(11, 15, 21, 240));
+    p.line_segment([rail.left_top(), rail.right_top()], Stroke::new(1.0_f32, BORDER_HI));
+
     let min_temp = snap.coolant_temp_c.min(snap.oil_temp_c);
     let warm_ok = min_temp >= 60.0;
     let pneu_ok = ctrl.n2_pressure_bar >= 100.0;
@@ -2387,35 +2628,50 @@ fn draw_footer_prompt(
 
     let (msg, col) = if highlight != EnginePart::None {
         let m = match highlight {
-            EnginePart::CylinderBlock => "3D Cylinder Block Pre-Heater — Click to toggle Pre-Heat (22°C -> 60°C)",
-            EnginePart::PneumaticHeads => "3D N2 Accumulator & Cam Covers — Click to pressurize valve springs (165 bar)",
-            EnginePart::SparkPlugs => "3D V-Valley Fuel Rail & Coils — Click to arm Fuel & Ignition",
-            EnginePart::CrankHubStarter => "3D Rear Pneumatic Air Starter — Click & Hold to crank V10",
-            EnginePart::IntakeTrumpets => "3D Intake Trumpets — Drag Up / Down to open throttle",
-            EnginePart::FlywheelHandCrank => "3D Front Crank Pulley — Drag circularly when stopped to hand-crank",
+            EnginePart::CylinderBlock => "3D CYLINDER BLOCK PRE-HEATER — CLICK TO TOGGLE PRE-HEAT (22°C -> 60°C)",
+            EnginePart::PneumaticHeads => "3D N2 ACCUMULATOR & CAM COVERS — CLICK TO PRESSURIZE VALVE SPRINGS (165 BAR)",
+            EnginePart::SparkPlugs => "3D V-VALLEY FUEL RAIL & COILS — CLICK TO ARM FUEL & IGNITION",
+            EnginePart::CrankHubStarter => "3D REAR PNEUMATIC AIR STARTER — CLICK & HOLD TO CRANK V10",
+            EnginePart::IntakeTrumpets => "3D INTAKE TRUMPETS — DRAG UP / DOWN TO MODULATE THROTTLE",
+            EnginePart::FlywheelHandCrank => "3D FRONT CRANK PULLEY — DRAG CIRCULARLY WHEN STOPPED TO HAND-CRANK",
             EnginePart::None => "",
         };
         (m.to_string(), TEXT_PRIMARY)
     } else if snap.cold_seized {
-        ("COLD SEIZED (<60°C) — Click the 3D Block Pre-Heaters to warm fluids first".to_string(), ACCENT_RED)
+        ("FAULT: COLD SEIZED (<60°C) — CLICK 3D BLOCK PRE-HEATERS TO WARM FLUIDS FIRST".to_string(), ACCENT_RED)
     } else if !warm_ok && !ctrl.preheat_on() {
         (
-            format!("STEP 1/4: Click the 3D Lower Block Manifolds to Pre-Heat ({:.0}°C -> 60°C)  •  or [Q] Auto Start", min_temp),
+            format!("STEP 1/4: CLICK 3D LOWER BLOCK MANIFOLDS TO PRE-HEAT ({:.0}°C -> 60°C)  |  OR [Q] AUTO START", min_temp),
             ACCENT_AMBER,
         )
     } else if !warm_ok {
-        (format!("Warming block & oil... ({:.0}°C / 60°C)", min_temp), ACCENT_AMBER)
+        (format!("STEP 1/4: WARMING BLOCK & OIL ({:.0}°C / 60°C)...", min_temp), ACCENT_AMBER)
     } else if !pneu_ok {
-        ("STEP 2/4: Click the 3D N2 Cylinder (right flank) or Cam Covers to pressurize (165 bar)".to_string(), ACCENT_AMBER)
+        ("STEP 2/4: CLICK 3D N2 CYLINDER OR CAM COVERS TO PRESSURIZE (165 BAR)".to_string(), ACCENT_AMBER)
     } else if !armed_ok {
-        ("STEP 3/4: Click the 3D V-Valley Fuel Rail (center top) to arm Fuel & Ignition".to_string(), ACCENT_AMBER)
+        ("STEP 3/4: CLICK 3D V-VALLEY FUEL RAIL TO ARM FUEL & IGNITION".to_string(), ACCENT_AMBER)
     } else if !snap.is_running {
-        ("STEP 4/4: Click & Hold the 3D Rear Air Starter to fire up the V10".to_string(), ACCENT_GREEN)
+        ("STEP 4/4: CLICK & HOLD 3D REAR AIR STARTER TO CRANK V10".to_string(), ACCENT_GREEN)
     } else {
-        ("MMB Drag: Orbit 3D Engine  •  Scroll: Zoom  •  [ESC] Reset  •  [R] Reset View".to_string(), TEXT_MUTED)
+        ("MMB DRAG: ORBIT 3D VIEW  |  SCROLL: ZOOM  |  [R] RESET VIEW  |  [ESC] RESET RIG".to_string(), TEXT_MUTED)
     };
 
-    p.text(Pos2::new(center_x, y), Align2::CENTER_BOTTOM, msg, FontId::proportional(11.0), col);
+    let pip = Rect::from_center_size(Pos2::new(rail.left() + 18.0, rail.center().y), Vec2::new(5.0, 5.0));
+    p.rect_filled(pip, Rounding::ZERO, col);
+    p.text(
+        Pos2::new(rail.left() + 28.0, rail.center().y),
+        Align2::LEFT_CENTER,
+        msg,
+        FontId::monospace(10.0),
+        col,
+    );
+    p.text(
+        Pos2::new(rail.right() - 16.0, rail.center().y),
+        Align2::RIGHT_CENTER,
+        "CELL-04 // 48kHz GAS-DYN",
+        FontId::monospace(9.0),
+        TEXT_MUTED,
+    );
 }
 
 fn draw_right_hud(
@@ -2427,9 +2683,9 @@ fn draw_right_hud(
 ) {
     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(rect), |ui| {
         draw_dyno_card(ui, snap, ctrl);
-        ui.add_space(10.0);
+        ui.add_space(8.0);
         draw_diag_card(ui, snap, diag_plot);
-        ui.add_space(10.0);
+        ui.add_space(8.0);
         draw_vitals_strip(ui, snap, ctrl);
         ui.add_space(8.0);
         draw_drag_toggle(ui, ctrl);
@@ -2451,21 +2707,14 @@ fn draw_dyno_card(ui: &mut egui::Ui, snap: &TelemetrySnapshot, ctrl: &mut Shared
     let card_w = ui.available_width().max(290.0);
     let (card_rect, _) = ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::hover());
     let p = ui.painter_at(card_rect);
-    p.rect_filled(card_rect, 5.0, bg_card());
-    p.rect_stroke(card_rect, 5.0, Stroke::new(1.0_f32, BORDER_SUBTLE));
+    draw_bevel_panel(&p, card_rect, bg_card());
+    let hdr = draw_module_header(&p, card_rect, "CH.01", "DYNO");
 
     let (peak_bhp, peak_bhp_rpm, peak_nm, peak_nm_rpm) = compute_dyno_peaks(snap);
-    p.text(
-        Pos2::new(card_rect.left() + 10.0, card_rect.top() + 8.0),
-        Align2::LEFT_TOP,
-        "DYNO",
-        FontId::proportional(11.0),
-        TEXT_MUTED,
-    );
 
-    // Quick [PULL] and [CLR] actions in dyno card header
-    let pull_rect = Rect::from_min_size(Pos2::new(card_rect.right() - 78.0, card_rect.top() + 5.0), Vec2::new(36.0, 17.0));
-    let clr_rect = Rect::from_min_size(Pos2::new(card_rect.right() - 38.0, card_rect.top() + 5.0), Vec2::new(30.0, 17.0));
+    // Hardware [PULL] and [CLR] switches docked inside CH.01 header bar
+    let pull_rect = Rect::from_min_size(Pos2::new(hdr.right() - 84.0, hdr.top() + 2.0), Vec2::new(46.0, 16.0));
+    let clr_rect = Rect::from_min_size(Pos2::new(hdr.right() - 35.0, hdr.top() + 2.0), Vec2::new(31.0, 16.0));
     let pull_resp = ui.interact(pull_rect, ui.id().with("dyno_pull"), Sense::click());
     let clr_resp = ui.interact(clr_rect, ui.id().with("dyno_clr"), Sense::click());
     if pull_resp.clicked() {
@@ -2483,37 +2732,31 @@ fn draw_dyno_card(ui: &mut egui::Ui, snap: &TelemetrySnapshot, ctrl: &mut Shared
     if clr_resp.clicked() {
         ctrl.clear_dyno_trace = true;
     }
-    p.rect_filled(
+    if pull_resp.hovered() || clr_resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let pull_led = if snap.dyno_sweep_running {
+        ACCENT_GREEN
+    } else {
+        Color32::from_rgb(24, 62, 42)
+    };
+    draw_hw_button(
+        &p,
         pull_rect,
-        3.0,
-        if snap.dyno_sweep_running {
-            Color32::from_rgb(28, 70, 48)
-        } else if pull_resp.hovered() {
-            Color32::from_rgb(28, 36, 46)
-        } else {
-            BG_PILL
-        },
-    );
-    p.text(
-        pull_rect.center(),
-        Align2::CENTER_CENTER,
         if snap.dyno_sweep_running { "RUN" } else { "PULL" },
-        FontId::proportional(9.5),
-        if snap.dyno_sweep_running || pull_resp.hovered() { ACCENT_GREEN } else { TEXT_PRIMARY },
+        snap.dyno_sweep_running,
+        pull_resp.hovered(),
+        Some(pull_led),
     );
-    p.text(
-        clr_rect.center(),
-        Align2::CENTER_CENTER,
-        "CLR",
-        FontId::proportional(9.5),
-        if clr_resp.hovered() { ACCENT_RED } else { TEXT_MUTED },
-    );
+    draw_hw_button(&p, clr_rect, "CLR", false, clr_resp.hovered(), None);
 
     // Dual Y-axes: Left Green (Power 0..1000 BHP), Right Amber (Torque 0..500 Nm)
     let pad = Rect::from_min_max(
-        Pos2::new(card_rect.left() + 34.0, card_rect.top() + 34.0),
-        Pos2::new(card_rect.right() - 34.0, card_rect.bottom() - 24.0),
+        Pos2::new(card_rect.left() + 34.0, card_rect.top() + 42.0),
+        Pos2::new(card_rect.right() - 34.0, card_rect.bottom() - 20.0),
     );
+    draw_inset_well(&p, pad, BG_WELL);
+
     let max_bhp = 1000.0_f32;
     let max_nm = 500.0_f32;
     let rpm_span = (DYNO_MAX_RPM - DYNO_MIN_RPM) as f32;
@@ -2526,30 +2769,30 @@ fn draw_dyno_card(ui: &mut egui::Ui, snap: &TelemetrySnapshot, ctrl: &mut Shared
     ] {
         let y = pad.bottom() - frac * pad.height();
         p.line_segment(
-            [Pos2::new(pad.left(), y), Pos2::new(pad.right(), y)],
-            Stroke::new(0.6_f32, Color32::from_rgb(20, 24, 32)),
+            [Pos2::new(pad.left() + 1.0, y), Pos2::new(pad.right() - 1.0, y)],
+            Stroke::new(0.6_f32, Color32::from_rgb(16, 23, 31)),
         );
-        p.text(Pos2::new(pad.left() - 4.0, y), Align2::RIGHT_CENTER, bhp_lbl, FontId::proportional(9.0), ACCENT_GREEN);
-        p.text(Pos2::new(pad.right() + 4.0, y), Align2::LEFT_CENTER, nm_lbl, FontId::proportional(9.0), ACCENT_AMBER);
+        p.text(Pos2::new(pad.left() - 4.0, y), Align2::RIGHT_CENTER, bhp_lbl, FontId::monospace(8.5), ACCENT_GREEN);
+        p.text(Pos2::new(pad.right() + 4.0, y), Align2::LEFT_CENTER, nm_lbl, FontId::monospace(8.5), ACCENT_AMBER);
     }
 
     for &(rpm_tick, lbl) in &[
-        (6000.0, "6k"),
-        (8000.0, "8k"),
-        (10000.0, "10k"),
-        (12000.0, "12k"),
-        (14000.0, "14k"),
-        (16000.0, "16k"),
-        (18000.0, "18k"),
-        (20000.0, "20k"),
+        (6000.0_f32, "6k"),
+        (8000.0_f32, "8k"),
+        (10000.0_f32, "10k"),
+        (12000.0_f32, "12k"),
+        (14000.0_f32, "14k"),
+        (16000.0_f32, "16k"),
+        (18000.0_f32, "18k"),
+        (20000.0_f32, "20k"),
     ] {
         let nx = ((rpm_tick - DYNO_MIN_RPM as f32) / rpm_span).clamp(0.0, 1.0);
         let x = pad.left() + nx * pad.width();
         p.line_segment(
-            [Pos2::new(x, pad.top()), Pos2::new(x, pad.bottom())],
-            Stroke::new(0.6_f32, Color32::from_rgb(20, 24, 32)),
+            [Pos2::new(x, pad.top() + 1.0), Pos2::new(x, pad.bottom() - 1.0)],
+            Stroke::new(0.6_f32, Color32::from_rgb(16, 23, 31)),
         );
-        p.text(Pos2::new(x, pad.bottom() + 5.0), Align2::CENTER_TOP, lbl, FontId::proportional(9.0), TEXT_MUTED);
+        p.text(Pos2::new(x, pad.bottom() + 4.0), Align2::CENTER_TOP, lbl, FontId::monospace(8.5), TEXT_MUTED);
     }
 
     // Gather smoothed recorded data samples (rpm, bhp, nm)
@@ -2603,8 +2846,8 @@ fn draw_dyno_card(ui: &mut egui::Ui, snap: &TelemetrySnapshot, ctrl: &mut Shared
     }
 
     if bhp_pts.len() >= 2 {
-        let bhp_area = Color32::from_rgba_unmultiplied(72, 188, 120, 26);
-        let nm_area = Color32::from_rgba_unmultiplied(222, 158, 62, 14);
+        let bhp_area = Color32::from_rgba_unmultiplied(62, 214, 128, 22);
+        let nm_area = Color32::from_rgba_unmultiplied(238, 166, 52, 12);
         for w in nm_pts.windows(2) {
             if (w[1].x - w[0].x).abs() > 0.4 && (pad.bottom() - w[0].y).max(pad.bottom() - w[1].y) > 0.4 {
                 p.add(egui::Shape::convex_polygon(
@@ -2623,26 +2866,25 @@ fn draw_dyno_card(ui: &mut egui::Ui, snap: &TelemetrySnapshot, ctrl: &mut Shared
                 ));
             }
         }
-        p.add(egui::Shape::line(nm_pts, Stroke::new(1.7_f32, ACCENT_AMBER)));
-        p.add(egui::Shape::line(bhp_pts, Stroke::new(2.2_f32, ACCENT_GREEN)));
+        p.add(egui::Shape::line(nm_pts, Stroke::new(1.6_f32, ACCENT_AMBER)));
+        p.add(egui::Shape::line(bhp_pts, Stroke::new(2.0_f32, ACCENT_GREEN)));
 
-        // Peak ring markers on curve
         if peak_bhp > 1.0 {
             let px = pad.left() + ((peak_bhp_rpm - DYNO_MIN_RPM as f32) / rpm_span).clamp(0.0, 1.0) * pad.width();
             let py = pad.bottom() - (peak_bhp / max_bhp).clamp(0.0, 1.0) * pad.height();
-            p.circle_stroke(Pos2::new(px, py), 4.0, Stroke::new(1.4_f32, ACCENT_GREEN));
+            p.circle_stroke(Pos2::new(px, py), 3.8, Stroke::new(1.3_f32, ACCENT_GREEN));
         }
         if peak_nm > 1.0 {
             let tx = pad.left() + ((peak_nm_rpm - DYNO_MIN_RPM as f32) / rpm_span).clamp(0.0, 1.0) * pad.width();
             let ty = pad.bottom() - (peak_nm / max_nm).clamp(0.0, 1.0) * pad.height();
-            p.circle_stroke(Pos2::new(tx, ty), 3.6, Stroke::new(1.3_f32, ACCENT_AMBER));
+            p.circle_stroke(Pos2::new(tx, ty), 3.4, Stroke::new(1.2_f32, ACCENT_AMBER));
         }
     }
 
-    // Hover crosshair readout (when cursor is inside plot area) OR live RPM readout
+    // Hover crosshair readout OR live RPM cursor
     let hover_pos = ui.ctx().input(|i| i.pointer.hover_pos());
     let mut header_summary = format!(
-        "Peak {:.0} BHP @ {:.1}k  •  {:.0} Nm @ {:.1}k",
+        "PK {:.0} BHP@{:.1}k | {:.0} Nm@{:.1}k",
         peak_bhp,
         peak_bhp_rpm * 0.001,
         peak_nm,
@@ -2653,16 +2895,15 @@ fn draw_dyno_card(ui: &mut egui::Ui, snap: &TelemetrySnapshot, ctrl: &mut Shared
         let nx = ((hp.x - pad.left()) / pad.width()).clamp(0.0, 1.0);
         let h_rpm = DYNO_MIN_RPM as f32 + nx * rpm_span;
         p.line_segment(
-            [Pos2::new(hp.x, pad.top()), Pos2::new(hp.x, pad.bottom())],
-            Stroke::new(0.9_f32, Color32::from_rgba_unmultiplied(228, 232, 240, 80)),
+            [Pos2::new(hp.x, pad.top() + 1.0), Pos2::new(hp.x, pad.bottom() - 1.0)],
+            Stroke::new(0.9_f32, Color32::from_rgba_unmultiplied(230, 238, 246, 90)),
         );
-        // Sample interpolated BHP & Nm at hover RPM
         if let Some((i_bhp, i_nm)) = sample_dyno_at_rpm(&spline_data, h_rpm) {
             let cy_bhp = pad.bottom() - (i_bhp / max_bhp).clamp(0.0, 1.0) * pad.height();
             let cy_nm = pad.bottom() - (i_nm / max_nm).clamp(0.0, 1.0) * pad.height();
-            p.circle_filled(Pos2::new(hp.x, cy_bhp), 3.5, ACCENT_GREEN);
-            p.circle_filled(Pos2::new(hp.x, cy_nm), 3.5, ACCENT_AMBER);
-            header_summary = format!("{:.0} RPM  •  {:.0} BHP  •  {:.0} Nm", h_rpm, i_bhp, i_nm);
+            p.circle_filled(Pos2::new(hp.x, cy_bhp), 3.2, ACCENT_GREEN);
+            p.circle_filled(Pos2::new(hp.x, cy_nm), 3.2, ACCENT_AMBER);
+            header_summary = format!("{:.0} RPM | {:.0} BHP | {:.0} Nm", h_rpm, i_bhp, i_nm);
         }
     } else if snap.rpm >= DYNO_MIN_RPM as f64 {
         let nx = (((snap.rpm as f32) - DYNO_MIN_RPM as f32) / rpm_span).clamp(0.0, 1.0);
@@ -2670,18 +2911,18 @@ fn draw_dyno_card(ui: &mut egui::Ui, snap: &TelemetrySnapshot, ctrl: &mut Shared
         let y_bhp = pad.bottom() - ((snap.power_bhp as f32) / max_bhp).clamp(0.0, 1.0) * pad.height();
         let y_nm = pad.bottom() - ((snap.torque_nm as f32) / max_nm).clamp(0.0, 1.0) * pad.height();
         p.line_segment(
-            [Pos2::new(x, pad.top()), Pos2::new(x, pad.bottom())],
-            Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(228, 232, 240, 48)),
+            [Pos2::new(x, pad.top() + 1.0), Pos2::new(x, pad.bottom() - 1.0)],
+            Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(230, 238, 246, 52)),
         );
-        p.circle_filled(Pos2::new(x, y_nm), 2.8, ACCENT_AMBER);
-        p.circle_filled(Pos2::new(x, y_bhp), 3.6, TEXT_PRIMARY);
+        p.circle_filled(Pos2::new(x, y_nm), 2.6, ACCENT_AMBER);
+        p.circle_filled(Pos2::new(x, y_bhp), 3.2, TEXT_PRIMARY);
     }
 
     p.text(
-        Pos2::new(card_rect.left() + 48.0, card_rect.top() + 8.5),
+        Pos2::new(card_rect.left() + 10.0, hdr.bottom() + 4.5),
         Align2::LEFT_TOP,
         header_summary,
-        FontId::proportional(10.0),
+        FontId::monospace(9.5),
         TEXT_PRIMARY,
     );
 }
@@ -2705,57 +2946,88 @@ fn sample_dyno_at_rpm(samples: &[(f32, f32, f32)], target_rpm: f32) -> Option<(f
 }
 
 fn draw_diag_card(ui: &mut egui::Ui, snap: &TelemetrySnapshot, diag_plot: &mut DiagnosticPlot) {
-    let card_h = 176.0_f32;
+    let card_h = 180.0_f32;
     let card_w = ui.available_width().max(290.0);
     let (card_rect, _) = ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::hover());
     let p = ui.painter_at(card_rect);
-    p.rect_filled(card_rect, 5.0, bg_card());
-    p.rect_stroke(card_rect, 5.0, Stroke::new(1.0_f32, BORDER_SUBTLE));
+    draw_bevel_panel(&p, card_rect, bg_card());
+    let hdr = draw_module_header(&p, card_rect, "CH.02", "SCOPE");
 
-    let tab1 = Rect::from_min_size(Pos2::new(card_rect.left() + 8.0, card_rect.top() + 5.0), Vec2::new(66.0, 17.0));
-    let tab2 = Rect::from_min_size(Pos2::new(card_rect.left() + 78.0, card_rect.top() + 5.0), Vec2::new(96.0, 17.0));
-    if ui.interact(tab1, ui.id().with("tab_pv"), Sense::click()).clicked() {
+    let tab1 = Rect::from_min_size(Pos2::new(hdr.right() - 102.0, hdr.top() + 2.0), Vec2::new(44.0, 16.0));
+    let tab2 = Rect::from_min_size(Pos2::new(hdr.right() - 55.0, hdr.top() + 2.0), Vec2::new(51.0, 16.0));
+    let r_pv = ui.interact(tab1, ui.id().with("tab_pv"), Sense::click());
+    let r_wave = ui.interact(tab2, ui.id().with("tab_wave"), Sense::click());
+    if r_pv.clicked() {
         *diag_plot = DiagnosticPlot::PvDiagram;
     }
-    if ui.interact(tab2, ui.id().with("tab_wave"), Sense::click()).clicked() {
+    if r_wave.clicked() {
         *diag_plot = DiagnosticPlot::Waveform;
     }
+    if r_pv.hovered() || r_wave.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let pv_on = *diag_plot == DiagnosticPlot::PvDiagram;
+    let wave_on = *diag_plot == DiagnosticPlot::Waveform;
+    draw_hw_button(
+        &p,
+        tab1,
+        "P-V",
+        pv_on,
+        r_pv.hovered(),
+        Some(if pv_on { ACCENT_CYAN } else { Color32::from_rgb(24, 52, 68) }),
+    );
+    draw_hw_button(
+        &p,
+        tab2,
+        "WAVE",
+        wave_on,
+        r_wave.hovered(),
+        Some(if wave_on { ACCENT_CYAN } else { Color32::from_rgb(24, 52, 68) }),
+    );
+
+    let mode_lbl = if pv_on { "CYL 01 P-V LOOP" } else { "EXHAUST MONOPOLE L/R" };
     p.text(
-        tab1.center(),
-        Align2::CENTER_CENTER,
-        "P-V LOOP",
-        FontId::proportional(10.0),
-        if *diag_plot == DiagnosticPlot::PvDiagram { ACCENT_CYAN } else { TEXT_MUTED },
+        Pos2::new(card_rect.left() + 10.0, hdr.bottom() + 4.5),
+        Align2::LEFT_TOP,
+        mode_lbl,
+        FontId::monospace(9.0),
+        TEXT_MUTED,
     );
     p.text(
-        tab2.center(),
-        Align2::CENTER_CENTER,
-        "EXHAUST WAVE",
-        FontId::proportional(10.0),
-        if *diag_plot == DiagnosticPlot::Waveform { ACCENT_CYAN } else { TEXT_MUTED },
+        Pos2::new(card_rect.right() - 10.0, hdr.bottom() + 4.5),
+        Align2::RIGHT_TOP,
+        format!("{:.1} bar | {:.0} K", snap.cylinders[0].pressure_bar, snap.cylinders[0].temp_k),
+        FontId::monospace(9.5),
+        TEXT_PRIMARY,
     );
 
     let pad = Rect::from_min_max(
-        Pos2::new(card_rect.left() + 30.0, card_rect.top() + 28.0),
-        Pos2::new(card_rect.right() - 12.0, card_rect.bottom() - 16.0),
+        Pos2::new(card_rect.left() + 30.0, card_rect.top() + 38.0),
+        Pos2::new(card_rect.right() - 10.0, card_rect.bottom() - 12.0),
     );
+    draw_inset_well(&p, pad, BG_WELL);
+
+    // Subtle Tektronix center-axis reticle ticks
+    let cx = pad.center().x;
+    let cy = pad.center().y;
+    let reticle_col = Stroke::new(0.7_f32, Color32::from_rgb(22, 32, 44));
+    p.line_segment([Pos2::new(cx, pad.top() + 1.0), Pos2::new(cx, pad.bottom() - 1.0)], reticle_col);
+    for i in 1..8 {
+        let tx = pad.left() + (i as f32 / 8.0) * pad.width();
+        p.line_segment([Pos2::new(tx, cy - 3.0), Pos2::new(tx, cy + 3.0)], reticle_col);
+        let ty = pad.top() + (i as f32 / 8.0) * pad.height();
+        p.line_segment([Pos2::new(cx - 3.0, ty), Pos2::new(cx + 3.0, ty)], reticle_col);
+    }
 
     match *diag_plot {
         DiagnosticPlot::PvDiagram => {
-            p.text(
-                Pos2::new(card_rect.right() - 10.0, card_rect.top() + 8.0),
-                Align2::RIGHT_TOP,
-                format!("{:.1} bar  |  {:.0} K", snap.cylinders[0].pressure_bar, snap.cylinders[0].temp_k),
-                FontId::proportional(10.0),
-                TEXT_PRIMARY,
-            );
-            for &(pr_tick, lbl) in &[(25.0, "25"), (50.0, "50"), (75.0, "75"), (100.0, "100")] {
+            for &(pr_tick, lbl) in &[(25.0_f32, "25"), (50.0_f32, "50"), (75.0_f32, "75"), (100.0_f32, "100")] {
                 let y = pad.bottom() - (pr_tick / 105.0) * pad.height();
                 p.line_segment(
-                    [Pos2::new(pad.left(), y), Pos2::new(pad.right(), y)],
-                    Stroke::new(0.6_f32, Color32::from_rgb(20, 24, 32)),
+                    [Pos2::new(pad.left() + 1.0, y), Pos2::new(pad.right() - 1.0, y)],
+                    Stroke::new(0.6_f32, Color32::from_rgb(16, 23, 31)),
                 );
-                p.text(Pos2::new(pad.left() - 4.0, y), Align2::RIGHT_CENTER, lbl, FontId::proportional(9.0), TEXT_MUTED);
+                p.text(Pos2::new(pad.left() - 4.0, y), Align2::RIGHT_CENTER, lbl, FontId::monospace(8.5), TEXT_MUTED);
             }
 
             let v_min = (CLEARANCE_VOL_M3 * 1e6) as f32 * 0.9;
@@ -2774,7 +3046,7 @@ fn draw_diag_card(ui: &mut egui::Ui, snap: &TelemetrySnapshot, diag_plot: &mut D
                 pts.push(map_pt(v, pr));
             }
             if pts.len() >= 3 && (max_p - min_p) > 0.8 {
-                let fill_col = Color32::from_rgba_unmultiplied(92, 180, 230, 22);
+                let fill_col = Color32::from_rgba_unmultiplied(68, 198, 242, 22);
                 let center = pts.iter().fold(Vec2::ZERO, |acc, &pt| acc + pt.to_vec2()) / pts.len() as f32;
                 let cp = center.to_pos2();
                 let n = pts.len();
@@ -2793,13 +3065,12 @@ fn draw_diag_card(ui: &mut egui::Ui, snap: &TelemetrySnapshot, diag_plot: &mut D
             }
             p.add(egui::Shape::line(pts, Stroke::new(1.7_f32, ACCENT_CYAN)));
             let cur_v = ((CLEARANCE_VOL_M3 + snap.cylinders[0].piston_norm * DISP_VOL_M3) * 1e6) as f32;
-            p.circle_filled(map_pt(cur_v, snap.cylinders[0].pressure_bar as f32), 3.4, ACCENT_AMBER);
+            p.circle_filled(map_pt(cur_v, snap.cylinders[0].pressure_bar as f32), 3.2, ACCENT_AMBER);
         }
         DiagnosticPlot::Waveform => {
-            let cy = pad.center().y;
             p.line_segment(
-                [Pos2::new(pad.left(), cy), Pos2::new(pad.right(), cy)],
-                Stroke::new(0.8_f32, Color32::from_rgb(24, 29, 38)),
+                [Pos2::new(pad.left() + 1.0, cy), Pos2::new(pad.right() - 1.0, cy)],
+                Stroke::new(0.8_f32, Color32::from_rgb(24, 34, 46)),
             );
             let mut pts_l = Vec::with_capacity(SCOPE_LEN);
             let mut pts_r = Vec::with_capacity(SCOPE_LEN);
@@ -2811,19 +3082,18 @@ fn draw_diag_card(ui: &mut egui::Ui, snap: &TelemetrySnapshot, diag_plot: &mut D
                 pts_r.push(Pos2::new(x, cy - snap.scope_right[i].clamp(-1.0, 1.0) * amp));
                 pts_a.push(Pos2::new(x, cy - snap.scope_audio[i].clamp(-1.0, 1.0) * amp));
             }
-            p.add(egui::Shape::line(pts_l, Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(92, 180, 230, 80))));
-            p.add(egui::Shape::line(pts_r, Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(222, 158, 62, 80))));
-            p.add(egui::Shape::line(pts_a, Stroke::new(1.6_f32, TEXT_PRIMARY)));
+            p.add(egui::Shape::line(pts_l, Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(68, 198, 242, 90))));
+            p.add(egui::Shape::line(pts_r, Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(238, 166, 52, 90))));
+            p.add(egui::Shape::line(pts_a, Stroke::new(1.5_f32, ACCENT_GREEN)));
         }
     }
 }
 
 fn draw_vitals_strip(ui: &mut egui::Ui, snap: &TelemetrySnapshot, ctrl: &SharedControls) {
     let strip_w = ui.available_width().max(290.0);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(strip_w, 42.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(strip_w, 46.0), Sense::hover());
     let p = ui.painter_at(rect);
-    p.rect_filled(rect, 5.0, bg_card());
-    p.rect_stroke(rect, 5.0, Stroke::new(1.0_f32, BORDER_SUBTLE));
+    draw_bevel_panel(&p, rect, bg_card());
 
     let cells = [
         ("BLOCK", format!("{:.0}°C", snap.coolant_temp_c), snap.coolant_temp_c > 112.0),
@@ -2831,22 +3101,32 @@ fn draw_vitals_strip(ui: &mut egui::Ui, snap: &TelemetrySnapshot, ctrl: &SharedC
         ("VALVE N2", format!("{:.0} b", ctrl.n2_pressure_bar), snap.valve_float_active),
         ("TRUMPET", format!("{:.0} mm", snap.trumpet_length_mm), false),
     ];
-    let cw = rect.width() / 4.0;
+    let inner = rect.shrink2(Vec2::new(4.0, 4.0));
+    let cw = inner.width() / 4.0;
     for (i, (lbl, val, warn)) in cells.iter().enumerate() {
-        let cx = rect.left() + (i as f32 + 0.5) * cw;
-        if i > 0 {
-            let sx = rect.left() + i as f32 * cw;
-            p.line_segment(
-                [Pos2::new(sx, rect.top() + 7.0), Pos2::new(sx, rect.bottom() - 7.0)],
-                Stroke::new(0.8_f32, BORDER_SUBTLE),
-            );
-        }
-        p.text(Pos2::new(cx, rect.top() + 7.0), Align2::CENTER_TOP, *lbl, FontId::proportional(9.0), TEXT_MUTED);
+        let cell_rect = Rect::from_min_max(
+            Pos2::new(inner.left() + i as f32 * cw + 2.0, inner.top()),
+            Pos2::new(inner.left() + (i + 1) as f32 * cw - 2.0, inner.bottom()),
+        );
+        draw_inset_well(&p, cell_rect, BG_WELL);
         p.text(
-            Pos2::new(cx, rect.top() + 20.0),
-            Align2::CENTER_TOP,
+            Pos2::new(cell_rect.left() + 5.0, cell_rect.top() + 4.0),
+            Align2::LEFT_TOP,
+            *lbl,
+            FontId::monospace(8.0),
+            TEXT_MUTED,
+        );
+        let pip = Rect::from_min_size(Pos2::new(cell_rect.right() - 7.0, cell_rect.top() + 4.5), Vec2::new(3.5, 3.5));
+        p.rect_filled(
+            pip,
+            Rounding::ZERO,
+            if *warn { ACCENT_RED } else { Color32::from_rgb(24, 34, 46) },
+        );
+        p.text(
+            Pos2::new(cell_rect.center().x, cell_rect.bottom() - 5.0),
+            Align2::CENTER_BOTTOM,
             val,
-            FontId::proportional(11.5),
+            FontId::monospace(11.0),
             if *warn { ACCENT_RED } else { TEXT_PRIMARY },
         );
     }
@@ -2856,30 +3136,24 @@ fn draw_drag_toggle(ui: &mut egui::Ui, ctrl: &mut SharedControls) {
     let strip_w = ui.available_width().max(290.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(strip_w, 30.0), Sense::hover());
     let p = ui.painter_at(rect);
-    p.rect_filled(rect, 5.0, bg_card());
-    p.rect_stroke(rect, 5.0, Stroke::new(1.0_f32, BORDER_SUBTLE));
+    draw_bevel_panel(&p, rect, bg_card());
 
     let cy = rect.center().y;
+    p.rect_filled(
+        Rect::from_min_size(Pos2::new(rect.left() + 8.0, cy - 5.0), Vec2::new(2.0, 10.0)),
+        Rounding::ZERO,
+        ACCENT_AMBER,
+    );
     p.text(
-        Pos2::new(rect.left() + 10.0, cy),
+        Pos2::new(rect.left() + 15.0, cy),
         Align2::LEFT_CENTER,
-        "LOAD",
-        FontId::proportional(9.5),
+        "RIG MODE",
+        FontId::monospace(9.5),
         TEXT_MUTED,
     );
 
-    let pill_w = 136.0_f32;
-    let pill_h = 20.0_f32;
-    let pill_rect = Rect::from_min_size(
-        Pos2::new(rect.right() - pill_w - 8.0, cy - pill_h * 0.5),
-        Vec2::new(pill_w, pill_h),
-    );
-    p.rect_filled(pill_rect, 3.0, BG_PILL);
-    p.rect_stroke(pill_rect, 3.0, Stroke::new(0.8_f32, BORDER_SUBTLE));
-
-    let half_w = pill_w * 0.5;
-    let bench_rect = Rect::from_min_size(pill_rect.min, Vec2::new(half_w, pill_h));
-    let track_rect = Rect::from_min_size(Pos2::new(pill_rect.left() + half_w, pill_rect.top()), Vec2::new(half_w, pill_h));
+    let bench_rect = Rect::from_center_size(Pos2::new(rect.right() - 78.0, cy), Vec2::new(64.0, 20.0));
+    let track_rect = Rect::from_center_size(Pos2::new(rect.right() - 10.0 - 32.0, cy), Vec2::new(64.0, 20.0));
     let bench_resp = ui.interact(bench_rect, ui.id().with("load_on_bench"), Sense::click());
     let track_resp = ui.interact(track_rect, ui.id().with("load_on_track"), Sense::click());
     if bench_resp.clicked() {
@@ -2892,29 +3166,24 @@ fn draw_drag_toggle(ui: &mut egui::Ui, ctrl: &mut SharedControls) {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
 
-    if !ctrl.track_drag_enabled {
-        p.rect_filled(bench_rect.shrink(1.0), 2.5, Color32::from_rgb(20, 48, 34));
-    } else {
-        p.rect_filled(track_rect.shrink(1.0), 2.5, Color32::from_rgb(20, 46, 56));
-    }
-
-    let bench_col = if !ctrl.track_drag_enabled {
-        ACCENT_GREEN
-    } else if bench_resp.hovered() {
-        TEXT_PRIMARY
-    } else {
-        TEXT_MUTED
-    };
-    let track_col = if ctrl.track_drag_enabled {
-        ACCENT_CYAN
-    } else if track_resp.hovered() {
-        TEXT_PRIMARY
-    } else {
-        TEXT_MUTED
-    };
-
-    p.text(bench_rect.center(), Align2::CENTER_CENTER, "ON BENCH", FontId::proportional(9.5), bench_col);
-    p.text(track_rect.center(), Align2::CENTER_CENTER, "ON TRACK", FontId::proportional(9.5), track_col);
+    let bench_on = !ctrl.track_drag_enabled;
+    let track_on = ctrl.track_drag_enabled;
+    draw_hw_button(
+        &p,
+        bench_rect,
+        "BENCH",
+        bench_on,
+        bench_resp.hovered(),
+        Some(if bench_on { ACCENT_GREEN } else { Color32::from_rgb(24, 62, 42) }),
+    );
+    draw_hw_button(
+        &p,
+        track_rect,
+        "TRACK",
+        track_on,
+        track_resp.hovered(),
+        Some(if track_on { ACCENT_CYAN } else { Color32::from_rgb(24, 52, 68) }),
+    );
 }
 
 fn compute_dyno_peaks(snap: &TelemetrySnapshot) -> (f32, f32, f32, f32) {
