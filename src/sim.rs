@@ -66,7 +66,29 @@ pub const GEAR_RATIOS: [f64; 7] = [2.85, 2.22, 1.80, 1.50, 1.29, 1.16, 1.08];
 const FINAL_DRIVE: f64 = 5.85;
 const WHEEL_RADIUS_M: f64 = 0.33;
 const CAR_MASS_KG: f64 = 605.0;
-const CAR_CDA: f64 = 1.12;
+const CAR_CDA: f64 = 0.95;
+
+/// Pick an engine-safe speed-matched gear (1..=7) when shifting into gear while rolling
+pub fn match_gear_for_speed(speed_kmh: f64) -> usize {
+    if speed_kmh < 45.0 {
+        return 1;
+    }
+    let speed_ms = speed_kmh / 3.6;
+    let mut best_g = 1;
+    let mut best_score = f64::INFINITY;
+    for (idx, &ratio) in GEAR_RATIOS.iter().enumerate() {
+        let g = idx + 1;
+        let wheel_to_crank = WHEEL_RADIUS_M / (ratio * FINAL_DRIVE);
+        let rpm = (speed_ms / wheel_to_crank) * 60.0 / (2.0 * PI);
+        let penalty = if rpm > 18_200.0 && g < 7 { 20_000.0 } else { 0.0 };
+        let score = (rpm - 13_500.0).abs() + penalty;
+        if score < best_score {
+            best_score = score;
+            best_g = g;
+        }
+    }
+    best_g
+}
 
 #[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -254,6 +276,7 @@ pub struct TelemetrySnapshot {
     pub monza_sector_name: &'static str,
     pub dyno_sweep_running: bool,
     pub effective_throttle: f64,
+    pub exhaust_flame: f32,
     pub required_n2_bar: f64,
     pub cylinders: [CylinderSnapshot; NUM_CYL],
     pub pv_trace: [(f32, f32); PV_POINTS],
@@ -293,6 +316,7 @@ impl Default for TelemetrySnapshot {
             monza_sector_name: "Pit Lane",
             dyno_sweep_running: false,
             effective_throttle: 0.0,
+            exhaust_flame: 0.0,
             required_n2_bar: 30.0,
             cylinders: [CylinderSnapshot::default(); NUM_CYL],
             pv_trace: [(0.0, 1.0); PV_POINTS],
@@ -623,6 +647,7 @@ struct Cylinder {
     exhaust_lift: f64,
     piston_x: f64,
     spark_cut_this_cycle: bool,
+    fuel_injecting_now: bool,
     intake_runner: GasNode,
     runner_gas: GasNode,
 }
@@ -657,6 +682,7 @@ impl Cylinder {
             exhaust_lift: 0.0,
             piston_x: 0.0,
             spark_cut_this_cycle: false,
+            fuel_injecting_now: false,
             intake_runner: GasNode::new(in_area * in_len, in_area),
             runner_gas: GasNode::new(runner_vol, runner_area),
         }
@@ -1062,6 +1088,8 @@ pub struct EngineSim {
     out_antialias_l: ButterworthLP,
     out_antialias_r: ButterworthLP,
     leveler: LevelingFilter,
+    audio_throttle_load: f32,
+    exhaust_flame: f64,
     rng_state: u32,
     starter_phase: f64,
 
@@ -1152,6 +1180,8 @@ impl EngineSim {
             out_antialias_l: ButterworthLP::new(sr_safe * 0.45, sr_safe),
             out_antialias_r: ButterworthLP::new(sr_safe * 0.45, sr_safe),
             leveler: LevelingFilter::new(28000.0, 1.9, 1.0e-6),
+            audio_throttle_load: 0.0,
+            exhaust_flame: 0.0,
             rng_state: 0x1357_2468,
             starter_phase: 0.0,
 
@@ -1180,6 +1210,7 @@ impl EngineSim {
         self.cold_seized = false;
         self.omega_rad_s = (ctrl.idle_rpm_target * 2.0 * PI / 60.0).max(400.0);
         self.idle_integral = 0.052;
+        self.audio_throttle_load = 0.05;
         self.plenum_pressure_pa = 32_000.0;
         self.airbox_gas = GasNode::new(0.010, 0.018);
         for c in &mut self.cylinders {
@@ -1225,8 +1256,14 @@ impl EngineSim {
         self.birthday_note_idx = 0;
         self.birthday_note_elapsed = 0.0;
         self.plenum_pressure_pa = P_ATM;
+        self.effective_throttle = 0.0;
         self.post_cut_timer = 0.0;
+        self.shift_cut_timer = 0.0;
         self.shift_sync_timer = 0.0;
+        self.blip_timer = 0.0;
+        self.shift_cooldown = 0.0;
+        self.audio_throttle_load = 0.0;
+        self.exhaust_flame = 0.0;
         self.firing_work_buf = [0.0; NUM_CYL];
         self.firing_angle_buf = [0.0; NUM_CYL];
         self.interval_work_accum = 0.0;
@@ -1361,18 +1398,19 @@ impl EngineSim {
             }
         }
 
-        let rpm_now = (self.omega_rad_s * 60.0 / (2.0 * PI)).abs();
-        let substeps: usize = if rpm_now >= 12_000.0 { 3 } else { 2 };
-        let dt = 1.0 / (self.sample_rate * substeps as f64);
+        const SUBSTEPS: usize = 3;
+        let dt = 1.0 / (self.sample_rate * SUBSTEPS as f64);
 
-        for _ in 0..substeps {
+        for _ in 0..SUBSTEPS {
             self.step_physics_substep(dt, ctrl);
         }
 
         // Write gas-dynamic exhaust & intake pulses into synthesizer channels
         let attenuation = (self.omega_rad_s.abs() / 40.0).clamp(0.0, 1.0);
         let attenuation_3 = attenuation * attenuation * attenuation;
-        let throttle_load = self.effective_throttle.clamp(0.0, 1.0) as f32;
+        let target_load = self.effective_throttle.clamp(0.0, 1.0) as f32;
+        self.audio_throttle_load += (target_load - self.audio_throttle_load) * 0.0014;
+        let throttle_load = self.audio_throttle_load;
         let intake_scale = attenuation_3 * 220.0 * (throttle_load as f64 * throttle_load as f64);
 
         let mut staging = [0.0_f32; 2];
@@ -1479,7 +1517,7 @@ impl EngineSim {
         if in_gearbox_mode {
             let req_g = ctrl.requested_gear.clamp(1, 7);
             if req_g > self.last_gear {
-                self.shift_cut_timer = 0.030;
+                self.shift_cut_timer = 0.026;
                 self.shift_sync_timer = 0.036;
                 self.shift_cooldown = 0.10;
                 self.last_gear = req_g;
@@ -1508,8 +1546,8 @@ impl EngineSim {
             let sweep_end = 19_250.0;
             if self.dyno_sweep_rpm >= sweep_end {
                 self.dyno_sweep_running = false;
-                ctrl.bench_mode = BenchMode::DynoManualBrake;
-                ctrl.dyno_brake_load = 0.25;
+                ctrl.bench_mode = BenchMode::FreeRev;
+                ctrl.throttle = 0.0;
             }
         }
 
@@ -1584,11 +1622,13 @@ impl EngineSim {
             && self.blip_timer <= 0.0
             && !ctrl.starter_active)
             || birthday_overrun_cut;
-        self.effective_throttle = if overrun_fuel_cut {
+        let target_throttle = if overrun_fuel_cut {
             0.004
         } else {
             requested_throttle.max(idle_cmd)
         };
+        let tps_alpha = (140.0 * dt).min(1.0);
+        self.effective_throttle += (target_throttle - self.effective_throttle) * tps_alpha;
 
         // 3. Shift-Cut, Happy Birthday Pitch Cut & Overrun DFCO
         let fuel_cut = self.shift_cut_timer > 0.0 || overrun_fuel_cut;
@@ -1656,6 +1696,7 @@ impl EngineSim {
         let mut heat_to_coolant = 0.0;
         let mut sum_itb_pressure = 0.0;
         let mut sum_runner_temp_k = 0.0;
+        let mut flame_accum = 0.0;
 
         // Spark advance (deg BTDC): ramps from 14 deg at idle up to 28 deg MBT at 19k RPM + ECU offset
         let base_adv_deg = 14.0 + 14.0 * ((rpm - 4000.0) / 15000.0).clamp(0.0, 1.0);
@@ -1741,7 +1782,9 @@ impl EngineSim {
             cyl.intake_runner.flow_to_cylinder_intake(dm_in, cyl.temp_k, dt);
 
             // Fuel injection during intake stroke (cut cleanly on shift or overrun)
-            if dm_in > 0.0 && ctrl.fuel_pump_on && !fuel_cut {
+            let injecting = dm_in > 0.0 && ctrl.fuel_pump_on && !fuel_cut;
+            cyl.fuel_injecting_now = injecting;
+            if injecting {
                 let target_afr = AFR_STOICH * ctrl.lambda_target.clamp(0.72, 1.25);
                 cyl.fuel_mass += dm_in / target_afr;
             }
@@ -1841,10 +1884,11 @@ impl EngineSim {
             // Gas-dynamic runner & collector flow (ported from engine-sim CombustionChamber + ExhaustSystem)
             cyl.runner_gas.add_flow_from_cylinder(dm_ex, cyl.temp_k, dt);
             if cyl.unburnt_fuel > 1e-8 && self.egt_c > 350.0 {
-                // Smooth afterburn oxidation in hot primary header (continuous heat release prevents derivative click)
-                let d_burn = cyl.unburnt_fuel * (12.0 * dt).min(1.0);
-                cyl.runner_gas.e_internal += d_burn * Q_LHV_FUEL * 0.08;
+                // Subtle afterburn oxidation in hot primary header (continuous heat release prevents derivative click)
+                let d_burn = cyl.unburnt_fuel * (10.0 * dt).min(1.0);
+                cyl.runner_gas.e_internal += d_burn * Q_LHV_FUEL * 0.055;
                 cyl.unburnt_fuel = (cyl.unburnt_fuel - d_burn).max(0.0);
+                flame_accum += d_burn * 1.4e6;
             }
             cyl.runner_gas.cool_to_ambient(dt, 0.075, 5.5, T_ATM);
             cyl.runner_gas.dissipate_excess_velocity();
@@ -1868,6 +1912,8 @@ impl EngineSim {
                 self.pv_trace[pv_idx] = ((vol * 1e6) as f32, (cyl.pressure_pa * 1e-5) as f32);
             }
         }
+
+        self.exhaust_flame = (self.exhaust_flame * (-24.0 * dt).exp() + flame_accum).clamp(0.0, 1.0);
 
         for col in &mut self.collectors {
             col.cool_to_ambient(dt, 0.16, 6.0, T_ATM);
@@ -2108,7 +2154,7 @@ impl EngineSim {
                 exhaust_lift_norm: c.exhaust_lift,
                 combustion_intensity: comb_vis,
                 spark_firing: c.spark_timer > 0.0,
-                fuel_injecting: ctrl.fuel_pump_on && theta > 6.8 && theta < 9.5 && rpm > 80.0,
+                fuel_injecting: c.fuel_injecting_now,
                 phase,
             };
         }
@@ -2157,6 +2203,7 @@ impl EngineSim {
             monza_sector_name: self.monza_sector_name,
             dyno_sweep_running: self.dyno_sweep_running,
             effective_throttle: self.effective_throttle,
+            exhaust_flame: self.exhaust_flame as f32,
             required_n2_bar: req_n2_bar,
             cylinders: cyl_snaps,
             pv_trace: self.pv_trace,
@@ -2949,5 +2996,72 @@ mod tests {
             bench_kmh,
             track_kmh
         );
+    }
+
+    #[test]
+    fn downshift_blip_and_dfco_have_no_step_pop_spike() {
+        assert_eq!(match_gear_for_speed(20.0), 1);
+        assert!(match_gear_for_speed(260.0) >= 4);
+
+        let mut sim = EngineSim::new(48_000.0);
+        let mut ctrl = SharedControls::default();
+        sim.quick_start(&mut ctrl);
+        ctrl.bench_mode = BenchMode::TrackManualGearbox;
+        ctrl.requested_gear = 4;
+        ctrl.throttle = 0.0;
+        let wheel_to_crank_4 = WHEEL_RADIUS_M / (GEAR_RATIOS[3] * FINAL_DRIVE);
+        sim.omega_rad_s = 15_000.0 * 2.0 * PI / 60.0;
+        sim.car_speed_ms = sim.omega_rad_s * wheel_to_crank_4;
+
+        let mut max_step_delta = 0.0_f32;
+        let mut prev_l = 0.0_f32;
+        let mut sample_idx = 0usize;
+        for phase in 0..4 {
+            let steps = match phase {
+                0 => 2_000,
+                1 => {
+                    ctrl.requested_gear = 3;
+                    12_000
+                }
+                2 => {
+                    ctrl.throttle = 1.0;
+                    4_000
+                }
+                _ => {
+                    ctrl.throttle = 0.0;
+                    8_000
+                }
+            };
+            for _ in 0..steps {
+                let (l, r) = sim.step_sample(&mut ctrl);
+                assert!(l.is_finite() && r.is_finite() && l.abs() <= 1.0 && r.abs() <= 1.0);
+                if sample_idx > 120 {
+                    max_step_delta = max_step_delta.max((l - prev_l).abs());
+                }
+                prev_l = l;
+                sample_idx += 1;
+            }
+        }
+        assert!(
+            max_step_delta < 0.35,
+            "Expected smooth downshift blip & DFCO lift-off without DSP pop spike (max_step_delta={:.4})",
+            max_step_delta
+        );
+
+        // DynoSweep should exit cleanly back to FreeRev at zero throttle
+        let mut sim_d = EngineSim::new(48_000.0);
+        let mut ctrl_d = SharedControls::default();
+        sim_d.quick_start(&mut ctrl_d);
+        ctrl_d.bench_mode = BenchMode::DynoSweep;
+        ctrl_d.throttle = 1.0;
+        sim_d.dyno_sweep_running = true;
+        sim_d.dyno_sweep_rpm = 18_600.0;
+        sim_d.omega_rad_s = 18_600.0 * 2.0 * PI / 60.0;
+        for _ in 0..48_000 {
+            sim_d.step_sample(&mut ctrl_d);
+        }
+        assert!(!sim_d.dyno_sweep_running, "Expected dyno sweep to finish");
+        assert_eq!(ctrl_d.bench_mode, BenchMode::FreeRev, "Expected DynoSweep to return to FreeRev");
+        assert!(ctrl_d.throttle < 0.01, "Expected throttle reset after DynoSweep");
     }
 }

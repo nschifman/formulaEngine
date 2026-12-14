@@ -6,9 +6,9 @@ use eframe::egui::{
 };
 
 use crate::sim::{
-    BenchMode, BORE_M, CLEARANCE_VOL_M3, CONROD_M, CRANK_RADIUS_M, DISP_VOL_M3, DYNO_BINS,
-    DYNO_MAX_RPM, DYNO_MIN_RPM, PV_POINTS, SCOPE_LEN, SharedControls, STROKE_M, StrokePhase,
-    TelemetrySnapshot, V_ANGLE_DEG,
+    match_gear_for_speed, BenchMode, BORE_M, CLEARANCE_VOL_M3, CONROD_M, CRANK_RADIUS_M,
+    DISP_VOL_M3, DYNO_BINS, DYNO_MAX_RPM, DYNO_MIN_RPM, PV_POINTS, SCOPE_LEN, SharedControls,
+    STROKE_M, StrokePhase, TelemetrySnapshot, V_ANGLE_DEG,
 };
 
 // 2000s F1 Telemetry Workstation Palette (Machined Gunmetal & Phosphor CRT/LCD)
@@ -63,6 +63,8 @@ pub struct FormulaApp {
     track_cam_blend: f32,
     wheel_angle_rad: f32,
     track_scroll_m: f32,
+    last_shown_gear: usize,
+    gear_flash_timer: f32,
 
     // Direct 3D / Slider Interaction State
     active_drag_part: EnginePart,
@@ -90,6 +92,8 @@ impl FormulaApp {
             track_cam_blend: 0.0,
             wheel_angle_rad: 0.0,
             track_scroll_m: 0.0,
+            last_shown_gear: 0,
+            gear_flash_timer: 0.0,
             active_drag_part: EnginePart::None,
             last_hovered_part: EnginePart::None,
             holding_starter: false,
@@ -187,7 +191,7 @@ impl FormulaApp {
                     BenchMode::TrackManualGearbox | BenchMode::MonzaHotlapAuto
                 ) {
                     ctrl.bench_mode = BenchMode::TrackManualGearbox;
-                    ctrl.requested_gear = 1;
+                    ctrl.requested_gear = match_gear_for_speed(snap.speed_kmh);
                 } else {
                     ctrl.requested_gear = (ctrl.requested_gear + 1).min(7);
                 }
@@ -206,6 +210,9 @@ impl FormulaApp {
             }
             if i.key_pressed(egui::Key::N) {
                 ctrl.bench_mode = BenchMode::FreeRev;
+            }
+            if i.key_pressed(egui::Key::M) {
+                ctrl.muted = !ctrl.muted;
             }
             if i.key_pressed(egui::Key::Q) {
                 ctrl.coolant_heater_on = true;
@@ -298,6 +305,12 @@ impl eframe::App for FormulaApp {
                 });
 
                 let dt = ctx.input(|i| i.unstable_dt).clamp(0.001, 0.05);
+                if snap.gear != self.last_shown_gear {
+                    self.last_shown_gear = snap.gear;
+                    self.gear_flash_timer = 0.18;
+                } else {
+                    self.gear_flash_timer = (self.gear_flash_timer - dt).max(0.0);
+                }
                 let target_blend = if ctrl.track_drag_enabled { 1.0 } else { 0.0 };
                 self.track_cam_blend += (target_blend - self.track_cam_blend) * (7.0 * dt).min(1.0);
                 if self.track_cam_blend < 0.002 && target_blend == 0.0 {
@@ -325,16 +338,26 @@ impl eframe::App for FormulaApp {
                 let pointer_pos = ctx.input(|i| i.pointer.interact_pos());
                 let hover_pos = ctx.input(|i| i.pointer.hover_pos());
                 let pos_over_hud = |p: Pos2| {
-                    throttle_hit_rect.contains(p) || right_hud_rect.contains(p)
+                    throttle_hit_rect.contains(p)
+                        || right_hud_rect.contains(p)
+                        || p.y < full_rect.top() + 58.0
+                        || p.y > full_rect.bottom() - 24.0
                 };
 
                 // 3. BUILD & RENDER LOW-POLY 3D V10 (single-pass with cached hover highlight)
                 let cam_dist = 1.55 + self.track_cam_blend * 2.75;
+                let vib_amp = if snap.is_running {
+                    (1.0 - self.track_cam_blend) * 0.0010 * (0.25 + snap.effective_throttle as f32 * 0.75)
+                } else {
+                    0.0
+                };
+                let vib_phase = (snap.crank_angle_rad as f32) * 5.0;
                 let cam_target = [
-                    0.0,
-                    0.11 + self.track_cam_blend * 0.12,
+                    vib_phase.sin() * vib_amp,
+                    0.11 + self.track_cam_blend * 0.12 + vib_phase.cos() * vib_amp * 0.6,
                     -0.58 * self.track_cam_blend,
                 ];
+                let hit_scale = self.cam_zoom * (1.55 / cam_dist);
                 let cam = Camera3D::new(
                     arena_center,
                     arena_scale_base * self.cam_zoom,
@@ -358,13 +381,14 @@ impl eframe::App for FormulaApp {
                         self.track_cam_blend,
                         self.wheel_angle_rad,
                         self.track_scroll_m,
+                        speed_ms,
                     );
                 }
                 scene.render(&painter);
 
                 let hovered_part = hover_pos
                     .filter(|p| !pos_over_hud(*p))
-                    .map(|p| hits.hit_test(p, self.cam_zoom))
+                    .map(|p| hits.hit_test(p, hit_scale))
                     .unwrap_or(EnginePart::None);
                 self.last_hovered_part = hovered_part;
 
@@ -377,7 +401,7 @@ impl eframe::App for FormulaApp {
 
                 if engine_resp.drag_started_by(egui::PointerButton::Primary) {
                     if let Some(pos) = pointer_pos.filter(|p| !pos_over_hud(*p)) {
-                        let part = hits.hit_test(pos, self.cam_zoom);
+                        let part = hits.hit_test(pos, hit_scale);
                         self.active_drag_part = part;
                         if part == EnginePart::FlywheelHandCrank {
                             let d = pos - hits.front_pulley_pos;
@@ -420,7 +444,7 @@ impl eframe::App for FormulaApp {
 
                 if engine_resp.clicked() {
                     if let Some(pos) = pointer_pos.filter(|p| !pos_over_hud(*p)) {
-                        match hits.hit_test(pos, self.cam_zoom) {
+                        match hits.hit_test(pos, hit_scale) {
                             EnginePart::CylinderBlock => ctrl.set_preheat(!ctrl.preheat_on()),
                             EnginePart::PneumaticHeads => ctrl.toggle_pneumatics(),
                             EnginePart::SparkPlugs => ctrl.toggle_arm(),
@@ -434,7 +458,7 @@ impl eframe::App for FormulaApp {
                     && ctx.input(|i| i.pointer.primary_down())
                 {
                     if let Some(pos) = pointer_pos.filter(|p| !pos_over_hud(*p)) {
-                        if hits.hit_test(pos, self.cam_zoom) == EnginePart::CrankHubStarter {
+                        if hits.hit_test(pos, hit_scale) == EnginePart::CrankHubStarter {
                             self.holding_starter = true;
                             starter_down = true;
                         }
@@ -457,7 +481,8 @@ impl eframe::App for FormulaApp {
                 }
 
                 // 5. TOP OPEN-SPACE TACHOMETER & SHIFT LIGHTS (clean, buttonless top bar)
-                draw_top_hud(&painter, full_rect, &snap, &ctrl);
+                let gear_flash = (self.gear_flash_timer / 0.18).clamp(0.0, 1.0);
+                draw_top_hud(&painter, full_rect, &snap, &ctrl, gear_flash);
 
                 // 6. LEFT VERTICAL THROTTLE SLIDER + KEYBIND MARKINGS
                 draw_vertical_throttle_slider(
@@ -474,7 +499,17 @@ impl eframe::App for FormulaApp {
                 draw_right_hud(ui, right_hud_rect, &snap, &mut ctrl, &mut self.diag_plot);
 
                 // 8. DOCKED BOTTOM TELEMETRY STATUS RAIL
-                draw_footer_prompt(&painter, full_rect, &snap, &ctrl, active_highlight);
+                draw_footer_prompt(
+                    ui,
+                    &painter,
+                    full_rect,
+                    &snap,
+                    &ctrl,
+                    active_highlight,
+                    &mut self.cam_yaw,
+                    &mut self.cam_pitch,
+                    &mut self.cam_zoom,
+                );
             });
 
         let ui_changed_mode = ctrl.bench_mode != orig_mode;
@@ -1348,10 +1383,11 @@ fn build_v10_scene_3d(
             ex_mat,
             true,
         );
+        let tail_tip = [col_x * 0.95, col_y + 0.008, col_z_b + 0.145];
         scene.push_cylinder_3d(
             cam,
             [col_x, col_y, col_z_b],
-            [col_x * 0.95, col_y + 0.008, col_z_b + 0.145],
+            tail_tip,
             [1.0, 0.0, 0.0],
             [0.0, 1.0, 0.0],
             0.027,
@@ -1360,6 +1396,54 @@ fn build_v10_scene_3d(
             ex_mat,
             false,
         );
+        let inner_glow = ((snap.egt_c - 650.0) / 400.0).clamp(0.0, 1.0) as f32;
+        let throat_col = Color32::from_rgb(
+            (14.0 + inner_glow * 235.0) as u8,
+            (16.0 + inner_glow * 96.0) as u8,
+            (22.0 + inner_glow * 18.0) as u8,
+        );
+        scene.push_disc_3d(
+            cam,
+            tail_tip,
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            0.025,
+            10,
+            Material::glass(throat_col),
+        );
+        if snap.exhaust_flame > 0.04 {
+            let f = snap.exhaust_flame.clamp(0.0, 1.0);
+            let flame_len = 0.07 + 0.22 * f;
+            let outer_tip = [tail_tip[0], tail_tip[1] + 0.004, tail_tip[2] + flame_len];
+            let core_tip = [tail_tip[0], tail_tip[1] + 0.002, tail_tip[2] + flame_len * 0.56];
+            let outer_alpha = (75.0 + 130.0 * f).min(210.0) as u8;
+            let core_alpha = (110.0 + 125.0 * f).min(235.0) as u8;
+            scene.push_cylinder_3d(
+                cam,
+                tail_tip,
+                outer_tip,
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                0.024,
+                0.004,
+                10,
+                Material::glass(Color32::from_rgba_unmultiplied(255, 138, 36, outer_alpha)),
+                false,
+            );
+            scene.push_cylinder_3d(
+                cam,
+                tail_tip,
+                core_tip,
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                0.014,
+                0.002,
+                8,
+                Material::glass(Color32::from_rgba_unmultiplied(165, 224, 255, core_alpha)),
+                false,
+            );
+        }
     }
 
     // 5. All 10 Cylinders, Pistons, Double-Cheek Crank Throws, H-Beam Conrods, Valves, Trumpets & Curved Headers
@@ -1764,24 +1848,28 @@ fn build_v10_scene_3d(
         Stroke::new(2.4_f32, Color32::from_rgb(122, 132, 150)),
     );
 
-    let ready_to_crank = min_temp >= 60.0 && ctrl.n2_pressure_bar >= 100.0 && ctrl.armed() && !snap.is_running;
-    let mut starter_col = if ctrl.starter_active {
-        ACCENT_AMBER
-    } else if ready_to_crank {
-        ACCENT_GREEN
+    let starter_pos = if ctrl.track_drag_enabled && snap.is_running {
+        Pos2::new(-9999.0, -9999.0)
     } else {
-        Color32::from_rgb(88, 96, 112)
+        let ready_to_crank = min_temp >= 60.0 && ctrl.n2_pressure_bar >= 100.0 && ctrl.armed() && !snap.is_running;
+        let mut starter_col = if ctrl.starter_active {
+            ACCENT_AMBER
+        } else if ready_to_crank {
+            ACCENT_GREEN
+        } else {
+            Color32::from_rgb(88, 96, 112)
+        };
+        if highlight == EnginePart::CrankHubStarter {
+            starter_col = tint_mix(starter_col, ACCENT_AMBER, 0.45);
+        }
+        let starter_mat = Material::metal(starter_col);
+        let starter_a = [0.0, 0.0, z_rear + 0.070];
+        let starter_mid = [0.0, 0.0, z_rear + 0.135];
+        let starter_b = [0.0, 0.0, z_rear + 0.185];
+        scene.push_cylinder_3d(cam, starter_a, starter_mid, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], 0.024, 0.032, 12, starter_mat, true);
+        scene.push_cylinder_3d(cam, starter_mid, starter_b, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], 0.034, 0.036, 12, starter_mat, true);
+        cam.project(starter_b).map(|(p, _, _)| p).unwrap_or(Pos2::ZERO)
     };
-    if highlight == EnginePart::CrankHubStarter {
-        starter_col = tint_mix(starter_col, ACCENT_AMBER, 0.45);
-    }
-    let starter_mat = Material::metal(starter_col);
-    let starter_a = [0.0, 0.0, z_rear + 0.070];
-    let starter_mid = [0.0, 0.0, z_rear + 0.135];
-    let starter_b = [0.0, 0.0, z_rear + 0.185];
-    scene.push_cylinder_3d(cam, starter_a, starter_mid, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], 0.024, 0.032, 12, starter_mat, true);
-    scene.push_cylinder_3d(cam, starter_mid, starter_b, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], 0.034, 0.036, 12, starter_mat, true);
-    let starter_pos = cam.project(starter_b).map(|(p, _, _)| p).unwrap_or(Pos2::ZERO);
 
     HitTargets3D {
         preheat_pts,
@@ -1827,8 +1915,13 @@ fn push_wireframe_f1_car(
     alpha: f32,
     wheel_angle: f32,
     track_scroll_m: f32,
+    speed_ms: f32,
 ) {
     let a = alpha.clamp(0.0, 1.0);
+    let s_halo = Stroke::new(
+        3.0_f32,
+        Color32::from_rgba_unmultiplied(40, 195, 255, (42.0 * a) as u8),
+    );
     let s_bright = Stroke::new(
         1.35_f32,
         Color32::from_rgba_unmultiplied(64, 224, 255, (205.0 * a) as u8),
@@ -1845,6 +1938,10 @@ fn push_wireframe_f1_car(
         0.8_f32,
         Color32::from_rgba_unmultiplied(24, 118, 195, (42.0 * a) as u8),
     );
+    let push_glow = |scene: &mut Scene3D, p0: [f32; 3], p1: [f32; 3]| {
+        scene.push_line_3d(cam, p0, p1, s_halo);
+        scene.push_line_3d(cam, p0, p1, s_bright);
+    };
 
     let y_ground = -0.115_f32;
     let y_floor = -0.085_f32;
@@ -1875,10 +1972,17 @@ fn push_wireframe_f1_car(
         make_body_ring(-1.24, -0.07, 0.46, 0.215, 0.255, 0.215),
     ];
     push_loft_wireframe(scene, cam, &nose_sections, true, s_mid, s_mid);
-    // Dorsal nose ridge + keel highlight
-    for w in nose_sections.windows(2) {
-        scene.push_line_3d(cam, w[0][4], w[1][4], s_bright);
+    // Dorsal nose ridge + keel + CAD diagonal bracing
+    for (idx, w) in nose_sections.windows(2).enumerate() {
+        push_glow(scene, w[0][4], w[1][4]);
         scene.push_line_3d(cam, w[0][0], w[1][0], s_mesh);
+        if idx % 2 == 0 {
+            scene.push_line_3d(cam, w[0][1], w[1][2], s_grid);
+            scene.push_line_3d(cam, w[0][7], w[1][6], s_grid);
+        } else {
+            scene.push_line_3d(cam, w[0][2], w[1][3], s_grid);
+            scene.push_line_3d(cam, w[0][6], w[1][5], s_grid);
+        }
     }
 
     // 2. Open Cockpit Tub Sides + Coaming + Firewall (z = -1.24 .. -0.34)
@@ -1902,11 +2006,11 @@ fn push_wireframe_f1_car(
     ];
     push_loft_wireframe(scene, cam, &cockpit_sections, false, s_mid, s_mid);
     for ring in &cockpit_sections {
-        scene.push_line_3d(cam, ring[0], ring[1], s_bright);
-        scene.push_line_3d(cam, ring[5], ring[6], s_bright);
+        push_glow(scene, ring[0], ring[1]);
+        push_glow(scene, ring[5], ring[6]);
     }
-    // Cockpit rim coaming + headrest arch + steering wheel ring
-    scene.push_line_3d(cam, [-0.145, 0.46, -1.24], [0.145, 0.46, -1.24], s_bright);
+    // Cockpit rim coaming, steering wheel ring, driver helmet & cockpit wing mirrors
+    push_glow(scene, [-0.145, 0.46, -1.24], [0.145, 0.46, -1.24]);
     let wheel_c = [0.0_f32, 0.34, -1.04];
     scene.push_line_3d(cam, [0.0, 0.26, -1.24], wheel_c, s_mid);
     for k in 0..10 {
@@ -1916,8 +2020,40 @@ fn push_wireframe_f1_car(
         let p1 = [wheel_c[0] + a1.cos() * 0.105, wheel_c[1] + a1.sin() * 0.075, wheel_c[2]];
         scene.push_line_3d(cam, p0, p1, s_bright);
     }
+    let helm_c = [0.0_f32, 0.56, -0.66];
+    let helm_r = 0.125_f32;
+    for k in 0..12 {
+        let a0 = (k as f32 / 12.0) * 2.0 * PI;
+        let a1 = ((k + 1) as f32 / 12.0) * 2.0 * PI;
+        // Horizontal & sagittal helmet meridian rings
+        scene.push_line_3d(
+            cam,
+            [helm_c[0] + a0.cos() * helm_r * 0.88, helm_c[1], helm_c[2] + a0.sin() * helm_r],
+            [helm_c[0] + a1.cos() * helm_r * 0.88, helm_c[1], helm_c[2] + a1.sin() * helm_r],
+            s_mid,
+        );
+        scene.push_line_3d(
+            cam,
+            [helm_c[0], helm_c[1] + a0.sin() * helm_r, helm_c[2] + a0.cos() * helm_r],
+            [helm_c[0], helm_c[1] + a1.sin() * helm_r, helm_c[2] + a1.cos() * helm_r],
+            s_bright,
+        );
+    }
+    for &sx in &[-1.0_f32, 1.0_f32] {
+        // Wing mirrors on cockpit flanks (z = -0.96, x = ±0.34, y = 0.49)
+        scene.push_line_3d(cam, [sx * 0.255, 0.465, -0.98], [sx * 0.34, 0.49, -0.96], s_mid);
+        let mir = [
+            [sx * 0.305, 0.474, -0.96],
+            [sx * 0.375, 0.474, -0.96],
+            [sx * 0.375, 0.510, -0.95],
+            [sx * 0.305, 0.510, -0.95],
+        ];
+        for i in 0..4 {
+            scene.push_line_3d(cam, mir[i], mir[(i + 1) % 4], s_bright);
+        }
+    }
 
-    // 3. Overhead Airbox / Roll Hoop & Sweeping Engine Cover (z = -0.46 .. +1.00)
+    // 3. Overhead Airbox / Roll Hoop, T-Cam Pod & Sweeping Engine Cover (z = -0.46 .. +1.00)
     // Open inverted-U cowl ribs so the V10 trumpets inside remain clearly visible
     let make_cowl_arch = |z: f32, hw_base: f32, hw_mid: f32, y_base: f32, y_peak: f32| -> Vec<[f32; 3]> {
         let ym = y_base + (y_peak - y_base) * 0.56;
@@ -1941,16 +2077,25 @@ fn push_wireframe_f1_car(
     ];
     push_loft_wireframe(scene, cam, &cover_sections, false, s_mesh, s_mid);
     for w in cover_sections.windows(2) {
-        scene.push_line_3d(cam, w[0][3], w[1][3], s_bright);
+        push_glow(scene, w[0][3], w[1][3]);
+        scene.push_line_3d(cam, w[0][1], w[1][2], s_grid);
+        scene.push_line_3d(cam, w[0][5], w[1][4], s_grid);
     }
-    // Inner Airbox Intake Oval Mouth at z = -0.46
+    // Inner Airbox Intake Oval Mouth + Roll-Hoop T-Cam Pod at z = -0.46..-0.44
     let intake_c = [0.0_f32, 0.69, -0.46];
     for k in 0..12 {
         let a0 = (k as f32 / 12.0) * 2.0 * PI;
         let a1 = ((k + 1) as f32 / 12.0) * 2.0 * PI;
         let p0 = [intake_c[0] + a0.cos() * 0.095, intake_c[1] + a0.sin() * 0.085, intake_c[2]];
         let p1 = [intake_c[0] + a1.cos() * 0.095, intake_c[1] + a1.sin() * 0.085, intake_c[2]];
-        scene.push_line_3d(cam, p0, p1, s_bright);
+        push_glow(scene, p0, p1);
+    }
+    scene.push_line_3d(cam, [0.0, 0.82, -0.44], [0.0, 0.89, -0.44], s_bright);
+    push_glow(scene, [-0.13, 0.89, -0.44], [0.13, 0.89, -0.44]);
+    for &sx in &[-1.0_f32, 1.0_f32] {
+        scene.push_line_3d(cam, [sx * 0.13, 0.875, -0.47], [sx * 0.13, 0.905, -0.47], s_bright);
+        scene.push_line_3d(cam, [sx * 0.13, 0.875, -0.41], [sx * 0.13, 0.905, -0.41], s_bright);
+        scene.push_line_3d(cam, [sx * 0.13, 0.89, -0.47], [sx * 0.13, 0.89, -0.41], s_bright);
     }
 
     // 4. Sculpted Sidepods (Left & Right, Coke-bottle taper around V10) + Bargeboards
@@ -2070,7 +2215,7 @@ fn push_wireframe_f1_car(
             [sx * fw_x, 0.04, -2.76],
         ];
         for i in 0..4 {
-            scene.push_line_3d(cam, ep[i], ep[(i + 1) % 4], s_bright);
+            push_glow(scene, ep[i], ep[(i + 1) % 4]);
         }
         scene.push_line_3d(cam, ep[0], ep[2], s_mesh);
     }
@@ -2090,7 +2235,7 @@ fn push_wireframe_f1_car(
             [sx * rw_x, 0.79, 1.12],
         ];
         for i in 0..4 {
-            scene.push_line_3d(cam, rep[i], rep[(i + 1) % 4], s_bright);
+            push_glow(scene, rep[i], rep[(i + 1) % 4]);
         }
         scene.push_line_3d(cam, [sx * rw_x, 0.48, 1.08], [sx * rw_x, 0.48, 1.49], s_mesh);
     }
@@ -2100,6 +2245,10 @@ fn push_wireframe_f1_car(
     let z_rear_axle = 0.92_f32;
     let y_axle = y_ground + 0.33; // matches WHEEL_RADIUS_M = 0.33
     let track_x = 0.74_f32;
+    let rim_blur_stroke = Stroke::new(
+        2.2_f32,
+        Color32::from_rgba_unmultiplied(64, 224, 255, (55.0 * a) as u8),
+    );
 
     let draw_wheel = |scene: &mut Scene3D, cx: f32, cy: f32, cz: f32, width: f32, is_right: bool| {
         let r_outer = 0.33_f32;
@@ -2121,11 +2270,16 @@ fn push_wireframe_f1_car(
             }
             rings.push(pts);
         }
-        // Coaxial tire sidewall + shoulder rings
+        // Coaxial tire sidewall + shoulder rings (with outer halo glow)
         for (idx, pts) in rings.iter().enumerate() {
-            let st = if idx == 1 || idx == 2 { s_mid } else { s_bright };
-            for k in 0..segs {
-                scene.push_line_3d(cam, pts[k], pts[(k + 1) % segs], st);
+            if idx == 0 || idx == 3 {
+                for k in 0..segs {
+                    push_glow(scene, pts[k], pts[(k + 1) % segs]);
+                }
+            } else {
+                for k in 0..segs {
+                    scene.push_line_3d(cam, pts[k], pts[(k + 1) % segs], s_mid);
+                }
             }
         }
         // Axial rotating tire ribs
@@ -2135,7 +2289,7 @@ fn push_wireframe_f1_car(
             scene.push_line_3d(cam, rings[2][k], rings[3][k], s_mesh);
         }
 
-        // Rim barrel & 10 rotating spokes (outer face)
+        // Rim barrel & 10 rotating spokes (outer face) + high-speed rim motion-blur ring
         let x_face = if is_right { cx + hw * 0.72 } else { cx - hw * 0.72 };
         let x_in_rim = if is_right { cx - hw * 0.72 } else { cx + hw * 0.72 };
         for k in 0..14 {
@@ -2147,6 +2301,12 @@ fn push_wireframe_f1_car(
             let pi1 = [x_in_rim, cy + th1.sin() * r_rim, cz + th1.cos() * r_rim];
             scene.push_line_3d(cam, po0, po1, s_bright);
             scene.push_line_3d(cam, pi0, pi1, s_mesh);
+            if speed_ms > 28.0 {
+                let r_blur = r_rim * 1.18;
+                let b0 = [x_face, cy + th0.sin() * r_blur, cz + th0.cos() * r_blur];
+                let b1 = [x_face, cy + th1.sin() * r_blur, cz + th1.cos() * r_blur];
+                scene.push_line_3d(cam, b0, b1, rim_blur_stroke);
+            }
         }
         for k in 0..10 {
             let th = wheel_angle + (k as f32 / 10.0) * 2.0 * PI;
@@ -2333,6 +2493,7 @@ fn draw_top_hud(
     full_rect: Rect,
     snap: &TelemetrySnapshot,
     ctrl: &SharedControls,
+    gear_flash: f32,
 ) {
     let top_bar = Rect::from_min_max(full_rect.min, Pos2::new(full_rect.right(), full_rect.top() + 58.0));
     p.rect_filled(top_bar, Rounding::ZERO, Color32::from_rgba_unmultiplied(11, 15, 21, 240));
@@ -2363,7 +2524,7 @@ fn draw_top_hud(
     p.text(
         Pos2::new(top_bar.left() + 25.0, top_bar.top() + 31.0),
         Align2::LEFT_TOP,
-        "SPEC-04  90° NA",
+        "SPEC-04  72° NA",
         FontId::monospace(9.0),
         TEXT_MUTED,
     );
@@ -2433,6 +2594,13 @@ fn draw_top_hud(
         if *is_gear {
             let gear_well = Rect::from_center_size(Pos2::new(*x, top_bar.top() + 42.5), Vec2::new(30.0, 20.0));
             draw_inset_well(p, gear_well, BG_WELL);
+            if gear_flash > 0.05 {
+                p.rect_stroke(
+                    gear_well,
+                    Rounding::ZERO,
+                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(68, 198, 242, (200.0 * gear_flash) as u8)),
+                );
+            }
             p.text(gear_well.center(), Align2::CENTER_CENTER, val, FontId::monospace(14.5), *c);
         } else {
             p.text(Pos2::new(*x, top_bar.top() + 34.0), Align2::CENTER_TOP, val, FontId::monospace(14.5), *c);
@@ -2601,18 +2769,23 @@ fn draw_vertical_throttle_slider(
     p.text(
         Pos2::new(bar_rect.left(), bar_rect.bottom() + 14.0),
         Align2::LEFT_TOP,
-        "[Z/X] SHIFT  [N] NEUT  [Q] START  [ESC] RST",
+        "[Z/X] SHIFT  [N] NEUT  [Q] START  [M] MUTE  [ESC] RST",
         FontId::monospace(9.5),
         TEXT_MUTED,
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_footer_prompt(
+    ui: &mut egui::Ui,
     p: &egui::Painter,
     full_rect: Rect,
     snap: &TelemetrySnapshot,
     ctrl: &SharedControls,
     highlight: EnginePart,
+    cam_yaw: &mut f32,
+    cam_pitch: &mut f32,
+    cam_zoom: &mut f32,
 ) {
     let rail = Rect::from_min_max(
         Pos2::new(full_rect.left(), full_rect.bottom() - 24.0),
@@ -2665,13 +2838,48 @@ fn draw_footer_prompt(
         FontId::monospace(10.0),
         col,
     );
+
+    // Compact camera view preset switches on bottom-right rail
+    let cy = rail.center().y;
+    let r_top = Rect::from_center_size(Pos2::new(rail.right() - 29.0, cy), Vec2::new(34.0, 16.0));
+    let r_side = Rect::from_center_size(Pos2::new(rail.right() - 68.0, cy), Vec2::new(38.0, 16.0));
+    let r_3q = Rect::from_center_size(Pos2::new(rail.right() - 107.0, cy), Vec2::new(34.0, 16.0));
     p.text(
-        Pos2::new(rail.right() - 16.0, rail.center().y),
+        Pos2::new(r_3q.left() - 8.0, cy),
         Align2::RIGHT_CENTER,
-        "CELL-04 // 48kHz GAS-DYN",
+        "CAM",
         FontId::monospace(9.0),
         TEXT_MUTED,
     );
+
+    let resp_3q = ui.interact(r_3q, ui.id().with("cam_3q"), Sense::click());
+    let resp_side = ui.interact(r_side, ui.id().with("cam_side"), Sense::click());
+    let resp_top = ui.interact(r_top, ui.id().with("cam_top"), Sense::click());
+    if resp_3q.clicked() {
+        *cam_yaw = -0.62;
+        *cam_pitch = 0.34;
+        *cam_zoom = 1.0;
+    }
+    if resp_side.clicked() {
+        *cam_yaw = -PI * 0.5;
+        *cam_pitch = 0.04;
+        *cam_zoom = 1.0;
+    }
+    if resp_top.clicked() {
+        *cam_yaw = -PI * 0.5;
+        *cam_pitch = 1.25;
+        *cam_zoom = 1.0;
+    }
+    if resp_3q.hovered() || resp_side.hovered() || resp_top.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+
+    let is_3q = (*cam_yaw + 0.62).abs() < 0.08 && (*cam_pitch - 0.34).abs() < 0.08;
+    let is_side = (*cam_yaw + PI * 0.5).abs() < 0.08 && (*cam_pitch - 0.04).abs() < 0.08;
+    let is_top = (*cam_yaw + PI * 0.5).abs() < 0.08 && (*cam_pitch - 1.25).abs() < 0.08;
+    draw_hw_button(p, r_3q, "3/4", is_3q, resp_3q.hovered(), None);
+    draw_hw_button(p, r_side, "SIDE", is_side, resp_side.hovered(), None);
+    draw_hw_button(p, r_top, "TOP", is_top, resp_top.hovered(), None);
 }
 
 fn draw_right_hud(
@@ -2689,6 +2897,8 @@ fn draw_right_hud(
         draw_vitals_strip(ui, snap, ctrl);
         ui.add_space(8.0);
         draw_drag_toggle(ui, ctrl);
+        ui.add_space(8.0);
+        draw_audio_strip(ui, ctrl);
     });
 }
 
@@ -2883,13 +3093,18 @@ fn draw_dyno_card(ui: &mut egui::Ui, snap: &TelemetrySnapshot, ctrl: &mut Shared
 
     // Hover crosshair readout OR live RPM cursor
     let hover_pos = ui.ctx().input(|i| i.pointer.hover_pos());
-    let mut header_summary = format!(
-        "PK {:.0} BHP@{:.1}k | {:.0} Nm@{:.1}k",
-        peak_bhp,
-        peak_bhp_rpm * 0.001,
-        peak_nm,
-        peak_nm_rpm * 0.001
-    );
+    let mut header_summary = if peak_bhp < 1.0 {
+        "NO PULL RECORDED — CLICK [PULL]".to_string()
+    } else {
+        format!(
+            "PK {:.0} BHP@{:.1}k | {:.0} Nm@{:.1}k",
+            peak_bhp,
+            peak_bhp_rpm * 0.001,
+            peak_nm,
+            peak_nm_rpm * 0.001
+        )
+    };
+    let mut hovering_curve = false;
 
     if let Some(hp) = hover_pos.filter(|pos| pad.contains(*pos)) {
         let nx = ((hp.x - pad.left()) / pad.width()).clamp(0.0, 1.0);
@@ -2904,6 +3119,7 @@ fn draw_dyno_card(ui: &mut egui::Ui, snap: &TelemetrySnapshot, ctrl: &mut Shared
             p.circle_filled(Pos2::new(hp.x, cy_bhp), 3.2, ACCENT_GREEN);
             p.circle_filled(Pos2::new(hp.x, cy_nm), 3.2, ACCENT_AMBER);
             header_summary = format!("{:.0} RPM | {:.0} BHP | {:.0} Nm", h_rpm, i_bhp, i_nm);
+            hovering_curve = true;
         }
     } else if snap.rpm >= DYNO_MIN_RPM as f64 {
         let nx = (((snap.rpm as f32) - DYNO_MIN_RPM as f32) / rpm_span).clamp(0.0, 1.0);
@@ -2923,7 +3139,7 @@ fn draw_dyno_card(ui: &mut egui::Ui, snap: &TelemetrySnapshot, ctrl: &mut Shared
         Align2::LEFT_TOP,
         header_summary,
         FontId::monospace(9.5),
-        TEXT_PRIMARY,
+        if peak_bhp < 1.0 && !hovering_curve { TEXT_MUTED } else { TEXT_PRIMARY },
     );
 }
 
@@ -3085,6 +3301,9 @@ fn draw_diag_card(ui: &mut egui::Ui, snap: &TelemetrySnapshot, diag_plot: &mut D
             p.add(egui::Shape::line(pts_l, Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(68, 198, 242, 90))));
             p.add(egui::Shape::line(pts_r, Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(238, 166, 52, 90))));
             p.add(egui::Shape::line(pts_a, Stroke::new(1.5_f32, ACCENT_GREEN)));
+            p.text(Pos2::new(pad.left() + 6.0, pad.top() + 4.0), Align2::LEFT_TOP, "L", FontId::monospace(8.0), ACCENT_CYAN);
+            p.text(Pos2::new(pad.left() + 18.0, pad.top() + 4.0), Align2::LEFT_TOP, "R", FontId::monospace(8.0), ACCENT_AMBER);
+            p.text(Pos2::new(pad.left() + 30.0, pad.top() + 4.0), Align2::LEFT_TOP, "MIX", FontId::monospace(8.0), ACCENT_GREEN);
         }
     }
 }
@@ -3152,8 +3371,8 @@ fn draw_drag_toggle(ui: &mut egui::Ui, ctrl: &mut SharedControls) {
         TEXT_MUTED,
     );
 
-    let bench_rect = Rect::from_center_size(Pos2::new(rect.right() - 78.0, cy), Vec2::new(64.0, 20.0));
-    let track_rect = Rect::from_center_size(Pos2::new(rect.right() - 10.0 - 32.0, cy), Vec2::new(64.0, 20.0));
+    let bench_rect = Rect::from_center_size(Pos2::new(rect.right() - 108.0, cy), Vec2::new(64.0, 20.0));
+    let track_rect = Rect::from_center_size(Pos2::new(rect.right() - 40.0, cy), Vec2::new(64.0, 20.0));
     let bench_resp = ui.interact(bench_rect, ui.id().with("load_on_bench"), Sense::click());
     let track_resp = ui.interact(track_rect, ui.id().with("load_on_track"), Sense::click());
     if bench_resp.clicked() {
@@ -3183,6 +3402,102 @@ fn draw_drag_toggle(ui: &mut egui::Ui, ctrl: &mut SharedControls) {
         track_on,
         track_resp.hovered(),
         Some(if track_on { ACCENT_CYAN } else { Color32::from_rgb(24, 52, 68) }),
+    );
+}
+
+fn draw_audio_strip(ui: &mut egui::Ui, ctrl: &mut SharedControls) {
+    let strip_w = ui.available_width().max(290.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(strip_w, 30.0), Sense::hover());
+    let p = ui.painter_at(rect);
+    draw_bevel_panel(&p, rect, bg_card());
+
+    let cy = rect.center().y;
+    p.rect_filled(
+        Rect::from_min_size(Pos2::new(rect.left() + 8.0, cy - 5.0), Vec2::new(2.0, 10.0)),
+        Rounding::ZERO,
+        ACCENT_CYAN,
+    );
+    p.text(
+        Pos2::new(rect.left() + 15.0, cy),
+        Align2::LEFT_CENTER,
+        "AUDIO",
+        FontId::monospace(9.5),
+        TEXT_MUTED,
+    );
+
+    let mute_rect = Rect::from_center_size(Pos2::new(rect.right() - 154.0, cy), Vec2::new(46.0, 20.0));
+    let mute_resp = ui.interact(mute_rect, ui.id().with("audio_mute_btn"), Sense::click());
+    if mute_resp.clicked() {
+        ctrl.muted = !ctrl.muted;
+    }
+    if mute_resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    draw_hw_button(
+        &p,
+        mute_rect,
+        if ctrl.muted { "MUTE" } else { "LIVE" },
+        ctrl.muted,
+        mute_resp.hovered(),
+        Some(if ctrl.muted { ACCENT_RED } else { ACCENT_GREEN }),
+    );
+
+    let vol_well = Rect::from_min_max(
+        Pos2::new(rect.right() - 126.0, cy - 7.0),
+        Pos2::new(rect.right() - 42.0, cy + 7.0),
+    );
+    let vol_resp = ui.interact(
+        vol_well.expand2(Vec2::new(2.0, 4.0)),
+        ui.id().with("audio_vol_bar"),
+        Sense::click_and_drag(),
+    );
+    if vol_resp.clicked() || vol_resp.dragged() {
+        if let Some(pos) = ui.ctx().input(|i| i.pointer.interact_pos()) {
+            let norm = ((pos.x - vol_well.left()) / vol_well.width()).clamp(0.0, 1.0);
+            ctrl.master_volume = norm;
+            if ctrl.muted && norm > 0.01 {
+                ctrl.muted = false;
+            }
+        }
+    }
+    if vol_resp.hovered() || vol_resp.dragged() {
+        ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+    }
+
+    draw_inset_well(&p, vol_well, BG_WELL);
+    let inner = vol_well.shrink(2.0);
+    let bars = 10usize;
+    let step_w = inner.width() / bars as f32;
+    let lit = if ctrl.muted {
+        0
+    } else {
+        (ctrl.master_volume * bars as f32).round() as usize
+    };
+    for b in 0..bars {
+        let bx0 = inner.left() + b as f32 * step_w + 0.8;
+        let bx1 = inner.left() + (b + 1) as f32 * step_w - 0.8;
+        let br = Rect::from_min_max(Pos2::new(bx0, inner.top()), Pos2::new(bx1, inner.bottom()));
+        let col = if b >= lit {
+            Color32::from_rgb(13, 18, 25)
+        } else if b >= 8 {
+            ACCENT_AMBER
+        } else {
+            ACCENT_GREEN
+        };
+        p.rect_filled(br, Rounding::ZERO, col);
+    }
+
+    let vol_txt = if ctrl.muted {
+        "MUTE".to_string()
+    } else {
+        format!("{:3.0}%", ctrl.master_volume * 100.0)
+    };
+    p.text(
+        Pos2::new(rect.right() - 8.0, cy),
+        Align2::RIGHT_CENTER,
+        vol_txt,
+        FontId::monospace(9.5),
+        if ctrl.muted { ACCENT_RED } else { TEXT_PRIMARY },
     );
 }
 

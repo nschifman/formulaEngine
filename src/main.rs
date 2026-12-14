@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod sim;
 mod ui;
 
@@ -296,6 +298,7 @@ fn sync_controls_out(
         if prev_mode == BenchMode::DynoSweep && local.bench_mode != BenchMode::DynoSweep {
             guard.bench_mode = local.bench_mode;
             guard.dyno_brake_load = local.dyno_brake_load;
+            guard.throttle = local.throttle;
         }
         if local.bench_mode == BenchMode::MonzaHotlapAuto {
             guard.requested_gear = local.requested_gear;
