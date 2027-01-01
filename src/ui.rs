@@ -7,7 +7,8 @@ use eframe::egui::{
 
 use crate::sim::{
     match_gear_for_speed, BenchMode, BORE_M, CLEARANCE_VOL_M3, CONROD_M, CRANK_RADIUS_M,
-    DISP_VOL_M3, DYNO_BINS, DYNO_MAX_RPM, DYNO_MIN_RPM, HOLD_RPM_RANGE, KNOCK_LAMBDA,
+    DISP_VOL_M3, DYNO_BINS, DYNO_MAX_RPM, DYNO_MIN_RPM, EXHAUST_CLOSES_DEG,
+    EXHAUST_OPENS_DEG, HOLD_RPM_RANGE, INTAKE_CLOSES_DEG, INTAKE_OPENS_DEG, KNOCK_LAMBDA,
     KNOCK_SPARK_OFFSET_DEG, LAMBDA_RANGE, PV_POINTS, SCOPE_LEN, SharedControls, SPARK_OFFSET_RANGE_DEG,
     STROKE_M, StrokePhase, TelemetrySnapshot, TRUMPET_MAX_M, TRUMPET_MIN_M, V_ANGLE_DEG,
 };
@@ -35,6 +36,7 @@ fn bg_card() -> Color32 {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DiagnosticPlot {
     PvDiagram,
+    PortPressure,
     Waveform,
 }
 
@@ -2785,6 +2787,7 @@ fn draw_vertical_throttle_slider(
 
 const ECU_CARD_SIZE: Vec2 = Vec2::new(306.0, 122.0);
 const PV_MAX_BAR: f32 = 150.0; // full spark advance peaks near 140 bar
+const PORT_MAX_BAR: f32 = 3.0;
 
 fn draw_ecu_card(
     ui: &mut egui::Ui,
@@ -3358,8 +3361,10 @@ fn draw_diag_card(ui: &mut egui::Ui, snap: &TelemetrySnapshot, diag_plot: &mut D
     draw_bevel_panel(&p, card_rect, bg_card());
     let hdr = draw_module_header(&p, card_rect, "CH.02", "SCOPE");
 
-    let tab1 = Rect::from_min_size(Pos2::new(hdr.right() - 102.0, hdr.top() + 2.0), Vec2::new(44.0, 16.0));
+    let tab1 = Rect::from_min_size(Pos2::new(hdr.right() - 149.0, hdr.top() + 2.0), Vec2::new(44.0, 16.0));
+    let tab_gas = Rect::from_min_size(Pos2::new(hdr.right() - 102.0, hdr.top() + 2.0), Vec2::new(44.0, 16.0));
     let tab2 = Rect::from_min_size(Pos2::new(hdr.right() - 55.0, hdr.top() + 2.0), Vec2::new(51.0, 16.0));
+    let r_gas = ui.interact(tab_gas, ui.id().with("tab_gas"), Sense::click());
     let r_pv = ui.interact(tab1, ui.id().with("tab_pv"), Sense::click());
     let r_wave = ui.interact(tab2, ui.id().with("tab_wave"), Sense::click());
     if r_pv.clicked() {
@@ -3368,10 +3373,14 @@ fn draw_diag_card(ui: &mut egui::Ui, snap: &TelemetrySnapshot, diag_plot: &mut D
     if r_wave.clicked() {
         *diag_plot = DiagnosticPlot::Waveform;
     }
-    if r_pv.hovered() || r_wave.hovered() {
+    if r_gas.clicked() {
+        *diag_plot = DiagnosticPlot::PortPressure;
+    }
+    if r_pv.hovered() || r_wave.hovered() || r_gas.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
     let pv_on = *diag_plot == DiagnosticPlot::PvDiagram;
+    let gas_on = *diag_plot == DiagnosticPlot::PortPressure;
     let wave_on = *diag_plot == DiagnosticPlot::Waveform;
     draw_hw_button(
         &p,
@@ -3383,6 +3392,14 @@ fn draw_diag_card(ui: &mut egui::Ui, snap: &TelemetrySnapshot, diag_plot: &mut D
     );
     draw_hw_button(
         &p,
+        tab_gas,
+        "GAS",
+        gas_on,
+        r_gas.hovered(),
+        Some(if gas_on { ACCENT_CYAN } else { Color32::from_rgb(24, 52, 68) }),
+    );
+    draw_hw_button(
+        &p,
         tab2,
         "WAVE",
         wave_on,
@@ -3390,7 +3407,16 @@ fn draw_diag_card(ui: &mut egui::Ui, snap: &TelemetrySnapshot, diag_plot: &mut D
         Some(if wave_on { ACCENT_CYAN } else { Color32::from_rgb(24, 52, 68) }),
     );
 
-    let mode_lbl = if pv_on { "CYL 01 P-V LOOP" } else { "EXHAUST MONOPOLE L/R" };
+    let (mode_lbl, readout) = match *diag_plot {
+        DiagnosticPlot::PortPressure => (
+            "CYL 01 PORT PRESSURE (bar)",
+            format!("VE {:.0}%", snap.ve_percent),
+        ),
+        DiagnosticPlot::PvDiagram | DiagnosticPlot::Waveform => (
+            if pv_on { "CYL 01 P-V LOOP" } else { "EXHAUST MONOPOLE L/R" },
+            format!("{:.1} bar | {:.0} K", snap.cylinders[0].pressure_bar, snap.cylinders[0].temp_k),
+        ),
+    };
     p.text(
         Pos2::new(card_rect.left() + 10.0, hdr.bottom() + 4.5),
         Align2::LEFT_TOP,
@@ -3401,7 +3427,7 @@ fn draw_diag_card(ui: &mut egui::Ui, snap: &TelemetrySnapshot, diag_plot: &mut D
     p.text(
         Pos2::new(card_rect.right() - 10.0, hdr.bottom() + 4.5),
         Align2::RIGHT_TOP,
-        format!("{:.1} bar | {:.0} K", snap.cylinders[0].pressure_bar, snap.cylinders[0].temp_k),
+        readout,
         FontId::monospace(9.5),
         TEXT_PRIMARY,
     );
@@ -3467,6 +3493,51 @@ fn draw_diag_card(ui: &mut egui::Ui, snap: &TelemetrySnapshot, diag_plot: &mut D
             let cur_v = ((CLEARANCE_VOL_M3 + snap.cylinders[0].piston_norm * DISP_VOL_M3) * 1e6) as f32;
             p.circle_filled(map_pt(cur_v, snap.cylinders[0].pressure_bar as f32), 3.2, ACCENT_AMBER);
         }
+        DiagnosticPlot::PortPressure => {
+            let y_at = |bar: f32| pad.bottom() - (bar / PORT_MAX_BAR).clamp(0.0, 1.0) * pad.height();
+            let x_at = |deg: f32| pad.left() + deg / 720.0 * pad.width();
+            for bar in [1.0_f32, 2.0, 3.0] {
+                let col = if bar == 1.0 { Color32::from_rgb(44, 58, 74) } else { Color32::from_rgb(16, 23, 31) };
+                p.line_segment(
+                    [Pos2::new(pad.left() + 1.0, y_at(bar)), Pos2::new(pad.right() - 1.0, y_at(bar))],
+                    Stroke::new(0.7_f32, col),
+                );
+                p.text(
+                    Pos2::new(pad.left() - 4.0, y_at(bar)),
+                    Align2::RIGHT_CENTER,
+                    format!("{bar:.0}"),
+                    FontId::monospace(8.5),
+                    TEXT_MUTED,
+                );
+            }
+            // When each valve is open: a wave only helps if it arrives inside its bar
+            let plot = p.with_clip_rect(pad);
+            for (opens, closes, col, lbl, row) in [
+                (EXHAUST_OPENS_DEG, EXHAUST_CLOSES_DEG, ACCENT_AMBER, "EX OPEN", 0.0_f32),
+                (INTAKE_OPENS_DEG, INTAKE_CLOSES_DEG, ACCENT_CYAN, "IN OPEN", 1.0),
+            ] {
+                let top = pad.top() + 3.0 + row * 11.0;
+                let bar = Rect::from_min_max(
+                    Pos2::new(x_at(opens as f32), top),
+                    Pos2::new(x_at(closes as f32), top + 9.0),
+                );
+                plot.rect_filled(bar, 0.0, col.gamma_multiply(0.22));
+                plot.text(bar.center(), Align2::CENTER_CENTER, lbl, FontId::monospace(7.5), col);
+            }
+            let deg_per_pt = 720.0 / PV_POINTS as f32;
+            for i in 1..PV_POINTS {
+                let (a, b) = (snap.port_trace[i - 1], snap.port_trace[i]);
+                let (xa, xb) = (x_at((i as f32 - 0.5) * deg_per_pt), x_at((i as f32 + 0.5) * deg_per_pt));
+                plot.line_segment(
+                    [Pos2::new(xa, y_at(a.1)), Pos2::new(xb, y_at(b.1))],
+                    Stroke::new(1.5_f32, ACCENT_AMBER),
+                );
+                plot.line_segment(
+                    [Pos2::new(xa, y_at(a.0)), Pos2::new(xb, y_at(b.0))],
+                    Stroke::new(1.7_f32, ACCENT_CYAN),
+                );
+            }
+        }
         DiagnosticPlot::Waveform => {
             p.line_segment(
                 [Pos2::new(pad.left() + 1.0, cy), Pos2::new(pad.right() - 1.0, cy)],
@@ -3500,7 +3571,7 @@ fn draw_vitals_strip(ui: &mut egui::Ui, snap: &TelemetrySnapshot, ctrl: &SharedC
 
     let cells = [
         ("BLOCK", format!("{:.0}°C", snap.coolant_temp_c), snap.coolant_temp_c > 112.0),
-        ("EGT", format!("{:.0}°C", snap.egt_c), snap.egt_c > 980.0),
+        ("EGT", format!("{:.0}°C", snap.egt_c), snap.egt_c > 1020.0),
         ("VALVE N2", format!("{:.0} b", ctrl.n2_pressure_bar), snap.valve_float_active),
         ("TRUMPET", format!("{:.0} mm", snap.trumpet_length_mm), false),
         ("HEALTH", format!("{:.0}%", snap.bore_health * 100.0), snap.bore_health < 0.80),
