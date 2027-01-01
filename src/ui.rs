@@ -3253,33 +3253,28 @@ fn draw_diag_card(ui: &mut egui::Ui, snap: &TelemetrySnapshot, diag_plot: &mut D
                 let ny = (pr / 105.0).clamp(0.0, 1.0);
                 Pos2::new(pad.left() + nx * pad.width(), pad.bottom() - ny * pad.height())
             };
-            let mut pts = Vec::with_capacity(PV_POINTS + 1);
-            let mut min_p = f32::MAX;
-            let mut max_p = f32::MIN;
-            for &(v, pr) in &snap.pv_trace {
-                min_p = min_p.min(pr);
-                max_p = max_p.max(pr);
-                pts.push(map_pt(v, pr));
-            }
-            if pts.len() >= 3 && (max_p - min_p) > 0.8 {
-                let fill_col = Color32::from_rgba_unmultiplied(68, 198, 242, 22);
-                let center = pts.iter().fold(Vec2::ZERO, |acc, &pt| acc + pt.to_vec2()) / pts.len() as f32;
-                let cp = center.to_pos2();
-                let n = pts.len();
-                for i in 0..n {
-                    let a = pts[i];
-                    let b = pts[(i + 1) % n];
-                    let area2 = (a.x - cp.x) * (b.y - cp.y) - (b.x - cp.x) * (a.y - cp.y);
-                    if area2.abs() > 1.0 {
-                        let tri = if area2 > 0.0 { vec![cp, a, b] } else { vec![cp, b, a] };
-                        p.add(egui::Shape::convex_polygon(tri, fill_col, Stroke::NONE));
-                    }
+            let pts: Vec<Pos2> = snap.pv_trace.iter().map(|&(v, pr)| map_pt(v, pr)).collect();
+            let plot = p.with_clip_rect(pad);
+
+            // Shade the power loop: expansion stroke (0..180 deg) down to the compression stroke at the
+            // same piston position, which is the mirrored crank angle (720 - theta)
+            let mut fill = egui::Mesh::default();
+            let fill_col = Color32::from_rgba_unmultiplied(68, 198, 242, 40);
+            for i in 0..PV_POINTS / 4 {
+                fill.colored_vertex(pts[i], fill_col);
+                fill.colored_vertex(pts[PV_POINTS - 1 - i], fill_col);
+                if i > 0 {
+                    let k = 2 * i as u32;
+                    fill.add_triangle(k - 2, k - 1, k);
+                    fill.add_triangle(k - 1, k + 1, k);
                 }
             }
-            if let Some(&first) = pts.first() {
-                pts.push(first);
+            plot.add(egui::Shape::mesh(fill));
+
+            // Separate segments: a joined polyline grows long miter spikes where the loop folds back at TDC/BDC
+            for i in 0..PV_POINTS {
+                plot.line_segment([pts[i], pts[(i + 1) % PV_POINTS]], Stroke::new(1.7_f32, ACCENT_CYAN));
             }
-            p.add(egui::Shape::line(pts, Stroke::new(1.7_f32, ACCENT_CYAN)));
             let cur_v = ((CLEARANCE_VOL_M3 + snap.cylinders[0].piston_norm * DISP_VOL_M3) * 1e6) as f32;
             p.circle_filled(map_pt(cur_v, snap.cylinders[0].pressure_bar as f32), 3.2, ACCENT_AMBER);
         }

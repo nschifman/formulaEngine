@@ -335,6 +335,12 @@ const IR_WAV_BYTES: &[u8] = include_bytes!("../assets/minimal_muffling_01.wav");
 const PRIMARY_OFFSETS_M: [f64; NUM_CYL] = [0.05, 0.04, 0.03, 0.02, 0.01, 0.05, 0.04, 0.03, 0.02, 0.01];
 const SOUND_ATTENUATION: [f32; NUM_CYL] = [0.8, 1.0, 1.1, 0.9, 0.7, 0.7, 0.8, 1.0, 1.1, 0.7];
 const PRIMARY_BASE_LEN_M: f64 = 0.45;
+
+/// Fixed intake tract length below the sliding trumpet (m), trumpet travel limits (m), and cam open duration
+const INTAKE_PORT_LEN_M: f64 = 0.085;
+const TRUMPET_MIN_M: f64 = 0.075;
+const TRUMPET_MAX_M: f64 = 0.135;
+const INTAKE_OPEN_CAM_DEG: f64 = 270.0;
 const BANK_COLLECTOR_LEN_M: [f64; 2] = [0.55, 0.60];
 
 /// Lotus-style "Happy Birthday" ECU pitch governor table (Key of A Major, RPM = 12 * f_Hz)
@@ -657,7 +663,7 @@ impl Cylinder {
         let vol = CLEARANCE_VOL_M3;
         let air_mass = (P_ATM * vol) / (R_AIR * T_ATM);
         let in_area = 0.00205;
-        let in_len = 0.085 + 0.135;
+        let in_len = INTAKE_PORT_LEN_M + TRUMPET_MAX_M;
         let runner_area = 0.00185;
         let runner_vol = 50.0e-6 + runner_area * (PRIMARY_BASE_LEN_M + PRIMARY_OFFSETS_M[idx]);
         Self {
@@ -1539,8 +1545,11 @@ impl EngineSim {
             requested_throttle = requested_throttle.max(0.75);
         }
 
-        // Dyno sweep override
-        if ctrl.bench_mode == BenchMode::DynoSweep && self.dyno_sweep_running {
+        // Dyno sweep override (switching to any other bench mode mid-pull cancels it)
+        if ctrl.bench_mode != BenchMode::DynoSweep {
+            self.dyno_sweep_running = false;
+        }
+        if self.dyno_sweep_running {
             requested_throttle = 1.0;
             self.dyno_sweep_rpm += 2200.0 * dt;
             let sweep_end = 19_250.0;
@@ -1639,13 +1648,15 @@ impl EngineSim {
             self.post_cut_timer = (self.post_cut_timer - dt).max(0.0);
         }
 
-        // 4. Variable Intake Trumpet Length (75mm high-RPM to 135mm low/mid-RPM)
+        // 4. Variable Intake Trumpet Length: auto mode tracks the length whose second-order wave
+        // (two round trips) fills the intake-open window, i.e. the peak of `wave_boost` below
+        let intake_open_s = (INTAKE_OPEN_CAM_DEG / 360.0) * (60.0 / rpm.max(2500.0));
         let target_trumpet_m = if ctrl.trumpets_auto {
-            let t = ((rpm - 11000.0) / 7500.0).clamp(0.0, 1.0);
-            0.135 - t * (0.135 - 0.075)
+            self.airbox_gas.speed_of_sound() * intake_open_s / 4.0 - INTAKE_PORT_LEN_M
         } else {
-            (ctrl.manual_trumpet_mm * 0.001).clamp(0.075, 0.135)
-        };
+            ctrl.manual_trumpet_mm * 0.001
+        }
+        .clamp(TRUMPET_MIN_M, TRUMPET_MAX_M);
         // Hydraulic trumpet actuator slew rate
         let slew = (target_trumpet_m - self.trumpet_length_m).clamp(-0.25 * dt, 0.25 * dt);
         self.trumpet_length_m += slew;
@@ -1662,11 +1673,10 @@ impl EngineSim {
         let t_airbox = self.airbox_gas.temp_k();
 
         let tb_area = 0.00000018 + 0.00215 * self.effective_throttle.powf(2.0);
-        let runner_len = 0.085 + self.trumpet_length_m;
-        let open_dur = (270.0 / 360.0) * (60.0 / rpm.max(2500.0));
+        let runner_len = INTAKE_PORT_LEN_M + self.trumpet_length_m;
         let c_in = self.airbox_gas.speed_of_sound();
         let round_trip_2 = 4.0 * runner_len / c_in;
-        let phase_err = ((open_dur - round_trip_2) / round_trip_2).abs();
+        let phase_err = ((intake_open_s - round_trip_2) / round_trip_2).abs();
         let wave_boost = if rpm > 5000.0 {
             1.0 + 0.16
                 * (-phase_err * phase_err * 7.0).exp()
@@ -3063,5 +3073,76 @@ mod tests {
         assert!(!sim_d.dyno_sweep_running, "Expected dyno sweep to finish");
         assert_eq!(ctrl_d.bench_mode, BenchMode::FreeRev, "Expected DynoSweep to return to FreeRev");
         assert!(ctrl_d.throttle < 0.01, "Expected throttle reset after DynoSweep");
+    }
+
+    #[test]
+    fn auto_trumpets_make_near_best_power_across_the_rev_range() {
+        let wot_bhp = |rpm: f64, manual_mm: Option<f64>| {
+            let mut sim = EngineSim::new(48_000.0);
+            let mut ctrl = SharedControls::default();
+            sim.quick_start(&mut ctrl);
+            ctrl.bench_mode = BenchMode::DynoRpmHold;
+            ctrl.dyno_hold_rpm = rpm;
+            ctrl.throttle = 1.0;
+            if let Some(mm) = manual_mm {
+                ctrl.trumpets_auto = false;
+                ctrl.manual_trumpet_mm = mm;
+            }
+            sim.omega_rad_s = rpm * 2.0 * PI / 60.0;
+            for _ in 0..24_000 {
+                sim.step_sample(&mut ctrl);
+            }
+            // Average out cycle-to-cycle burn variation
+            let n = 9_600;
+            let mut sum = 0.0;
+            for _ in 0..n {
+                sim.step_sample(&mut ctrl);
+                sum += sim.filtered_power_bhp;
+            }
+            sum / n as f64
+        };
+
+        for rpm in [12_000.0, 15_000.0, 19_000.0] {
+            let auto = wot_bhp(rpm, None);
+            let best = [75.0, 105.0, 120.0, 135.0]
+                .iter()
+                .map(|&mm| wot_bhp(rpm, Some(mm)))
+                .fold(0.0_f64, f64::max);
+            assert!(
+                auto > best * 0.985,
+                "Auto trumpets should be within 1.5% of the best fixed length at {} RPM: auto={:.1} best={:.1} BHP",
+                rpm,
+                auto,
+                best
+            );
+        }
+    }
+
+    #[test]
+    fn leaving_dyno_sweep_mode_cancels_the_pull() {
+        for exit_mode in [BenchMode::FreeRev, BenchMode::TrackManualGearbox] {
+            let mut sim = EngineSim::new(48_000.0);
+            let mut ctrl = SharedControls::default();
+            sim.quick_start(&mut ctrl);
+            ctrl.start_dyno_sweep = true;
+            for _ in 0..24_000 {
+                sim.step_sample(&mut ctrl);
+            }
+            assert!(sim.snapshot(&ctrl).dyno_sweep_running, "Expected pull to be running");
+
+            // [N] or a gear change mid-pull switches the bench mode from the UI
+            ctrl.bench_mode = exit_mode;
+            sim.step_sample(&mut ctrl);
+            assert!(
+                !sim.snapshot(&ctrl).dyno_sweep_running,
+                "Expected {:?} to cancel the pull",
+                exit_mode
+            );
+
+            // A fresh pull still starts afterwards
+            ctrl.start_dyno_sweep = true;
+            sim.step_sample(&mut ctrl);
+            assert!(sim.snapshot(&ctrl).dyno_sweep_running, "Expected a new pull to start");
+        }
     }
 }
