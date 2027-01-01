@@ -33,6 +33,14 @@ const AFR_STOICH: f64 = 14.7;
 const ENGINE_INERTIA: f64 = 0.036; // kg*m^2 (ultra-light titanium crank + carbon clutch)
 const FOUR_PI: f64 = 4.0 * PI;
 
+// ECU tuning limits, and the full-load detonation thresholds beyond which each knock event wears the bores
+pub const LAMBDA_RANGE: (f64, f64) = (0.72, 1.25);
+pub const SPARK_OFFSET_RANGE_DEG: (f64, f64) = (-15.0, 15.0);
+pub const HOLD_RPM_RANGE: (f64, f64) = (6_000.0, 19_500.0);
+pub const KNOCK_LAMBDA: f64 = 1.08;
+pub const KNOCK_SPARK_OFFSET_DEG: f64 = 7.5;
+const KNOCK_WEAR_PER_EVENT: f64 = 5.0e-5; // ~1,500 events/s at 18k RPM: a ruined engine in ~12 s
+
 #[inline]
 pub fn gas_cv(t: f64) -> f64 {
     CV_A + CV_B * t.clamp(200.0, 3600.0)
@@ -67,6 +75,7 @@ const FINAL_DRIVE: f64 = 5.85;
 const WHEEL_RADIUS_M: f64 = 0.33;
 const CAR_MASS_KG: f64 = 605.0;
 const CAR_CDA: f64 = 0.95;
+const BRAKE_DECEL_MS2: f64 = 41.0; // ~4.2 g carbon brakes, used for both braking points and brake torque
 
 /// Pick an engine-safe speed-matched gear (1..=7) when shifting into gear while rolling
 pub fn match_gear_for_speed(speed_kmh: f64) -> usize {
@@ -162,6 +171,25 @@ impl SharedControls {
         } else {
             165.0
         };
+    }
+
+    /// Warm, pressurize, arm and fire the engine in one step
+    pub fn request_quick_start(&mut self) {
+        self.set_preheat(true);
+        self.n2_pressure_bar = 165.0;
+        self.fuel_pump_on = true;
+        self.ignition_on = true;
+        self.starter_active = false;
+        self.quick_start_trigger = true;
+    }
+
+    /// Restore the baseline ECU map (mixture, spark and trumpets)
+    pub fn reset_ecu_tune(&mut self) {
+        let base = Self::default();
+        self.lambda_target = base.lambda_target;
+        self.spark_offset_deg = base.spark_offset_deg;
+        self.trumpets_auto = base.trumpets_auto;
+        self.manual_trumpet_mm = base.manual_trumpet_mm;
     }
 
     pub fn armed(&self) -> bool {
@@ -338,8 +366,8 @@ const PRIMARY_BASE_LEN_M: f64 = 0.45;
 
 /// Fixed intake tract length below the sliding trumpet (m), trumpet travel limits (m), and cam open duration
 const INTAKE_PORT_LEN_M: f64 = 0.085;
-const TRUMPET_MIN_M: f64 = 0.075;
-const TRUMPET_MAX_M: f64 = 0.135;
+pub const TRUMPET_MIN_M: f64 = 0.075;
+pub const TRUMPET_MAX_M: f64 = 0.135;
 const INTAKE_OPEN_CAM_DEG: f64 = 270.0;
 const BANK_COLLECTOR_LEN_M: [f64; 2] = [0.55, 0.60];
 
@@ -1795,7 +1823,7 @@ impl EngineSim {
             let injecting = dm_in > 0.0 && ctrl.fuel_pump_on && !fuel_cut;
             cyl.fuel_injecting_now = injecting;
             if injecting {
-                let target_afr = AFR_STOICH * ctrl.lambda_target.clamp(0.72, 1.25);
+                let target_afr = AFR_STOICH * ctrl.lambda_target.clamp(LAMBDA_RANGE.0, LAMBDA_RANGE.1);
                 cyl.fuel_mass += dm_in / target_afr;
             }
 
@@ -1814,7 +1842,7 @@ impl EngineSim {
 
                     let residual_frac =
                         (1.0 - cyl.fresh_air_mass / cyl.air_mass.max(1e-7)).clamp(0.0, 0.70);
-                    let lam = ctrl.lambda_target.clamp(0.72, 1.25);
+                    let lam = ctrl.lambda_target.clamp(LAMBDA_RANGE.0, LAMBDA_RANGE.1);
                     let afr_slow = 1.0 + 1.35 * (lam - 0.90).powi(2);
                     let egr_slow = 1.0 + 0.85 * residual_frac;
                     cyl.burn_dur_rad = (1.06 * afr_slow * egr_slow).clamp(0.95, 1.85);
@@ -1835,14 +1863,14 @@ impl EngineSim {
                     cyl.unburnt_fuel = 0.0;
 
                     let high_load = p_in_static > 78_000.0;
-                    let knock_risk = (ctrl.spark_offset_deg > 7.5 && high_load)
-                        || (ctrl.lambda_target > 1.08 && high_load)
+                    let knock_risk = (ctrl.spark_offset_deg > KNOCK_SPARK_OFFSET_DEG && high_load)
+                        || (ctrl.lambda_target > KNOCK_LAMBDA && high_load)
                         || (self.coolant_temp_c > 118.0 && high_load);
                     if knock_risk && rpm > 6000.0 {
                         cyl.knock_timer = 0.04;
                         self.knock_active_timer = 0.25;
                         self.knock_count += 1;
-                        self.bore_health = (self.bore_health - 0.003).max(0.05);
+                        self.bore_health = (self.bore_health - KNOCK_WEAR_PER_EVENT).max(0.05);
                     }
                 } else {
                     cyl.unburnt_fuel = cyl.fuel_mass;
@@ -2385,16 +2413,16 @@ fn monza_driver(
     let next_speed = SEGMENTS[next_idx].1;
     let dist_to_next = (end_d - dist_m).max(1.0);
 
-    // Compute braking distance at 4.3G (~42 m/s^2) F1 carbon brakes
+    // Brake early enough to reach the next segment at its target speed
     let need_brake_for_next = if speed_ms > next_speed {
-        let req_dist = (speed_ms * speed_ms - next_speed * next_speed) / (2.0 * 41.0);
+        let req_dist = (speed_ms * speed_ms - next_speed * next_speed) / (2.0 * BRAKE_DECEL_MS2);
         dist_to_next <= req_dist + 18.0
     } else {
         false
     };
 
     let (tps, brake_nm) = if speed_ms > seg_speed + 2.5 || need_brake_for_next {
-        (0.0, 4800.0)
+        (0.0, CAR_MASS_KG * BRAKE_DECEL_MS2 * WHEEL_RADIUS_M)
     } else if speed_ms < seg_speed - 1.5 {
         (1.0, 0.0)
     } else {
@@ -3143,6 +3171,60 @@ mod tests {
             ctrl.start_dyno_sweep = true;
             sim.step_sample(&mut ctrl);
             assert!(sim.snapshot(&ctrl).dyno_sweep_running, "Expected a new pull to start");
+        }
+    }
+
+    #[test]
+    fn knock_damage_is_gradual_and_only_past_the_marked_thresholds() {
+        let health_after_2s = |lambda: f64, spark: f64| {
+            let mut sim = EngineSim::new(48_000.0);
+            let mut ctrl = SharedControls::default();
+            sim.quick_start(&mut ctrl);
+            ctrl.bench_mode = BenchMode::DynoRpmHold;
+            ctrl.dyno_hold_rpm = 18_000.0;
+            ctrl.throttle = 1.0;
+            ctrl.lambda_target = lambda;
+            ctrl.spark_offset_deg = spark;
+            sim.omega_rad_s = 18_000.0 * 2.0 * PI / 60.0;
+            for _ in 0..96_000 {
+                sim.step_sample(&mut ctrl);
+            }
+            sim.snapshot(&ctrl).bore_health
+        };
+        assert_eq!(health_after_2s(KNOCK_LAMBDA - 0.01, KNOCK_SPARK_OFFSET_DEG - 0.1), 1.0);
+        for (lambda, spark) in [(KNOCK_LAMBDA + 0.02, 0.0), (0.88, KNOCK_SPARK_OFFSET_DEG + 0.5)] {
+            let health = health_after_2s(lambda, spark);
+            assert!(
+                health > 0.70 && health < 0.95,
+                "Expected visible but survivable knock wear after 2 s, got health {:.2}",
+                health
+            );
+        }
+    }
+
+    #[test]
+    fn monza_driver_brakes_to_corner_speed_in_time() {
+        let mut sim = EngineSim::new(48_000.0);
+        let mut ctrl = SharedControls::default();
+        sim.quick_start(&mut ctrl);
+        ctrl.bench_mode = BenchMode::MonzaHotlapAuto;
+        ctrl.track_drag_enabled = true;
+
+        // Standing start through the two slowest chicanes: (segment entry distance, target m/s)
+        for (entry_m, target_ms) in [(980.0, 21.0), (1820.0, 29.0)] {
+            let mut steps = 0;
+            while sim.monza_dist_m < entry_m {
+                sim.step_sample(&mut ctrl);
+                steps += 1;
+                assert!(steps < 48_000 * 30, "Car never reached {} m", entry_m);
+            }
+            assert!(
+                sim.car_speed_ms < target_ms + 5.0,
+                "Entered the corner at {} m doing {:.0} km/h, target {:.0} km/h",
+                entry_m,
+                sim.car_speed_ms * 3.6,
+                target_ms * 3.6
+            );
         }
     }
 }

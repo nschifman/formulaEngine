@@ -7,8 +7,9 @@ use eframe::egui::{
 
 use crate::sim::{
     match_gear_for_speed, BenchMode, BORE_M, CLEARANCE_VOL_M3, CONROD_M, CRANK_RADIUS_M,
-    DISP_VOL_M3, DYNO_BINS, DYNO_MAX_RPM, DYNO_MIN_RPM, PV_POINTS, SCOPE_LEN, SharedControls,
-    STROKE_M, StrokePhase, TelemetrySnapshot, V_ANGLE_DEG,
+    DISP_VOL_M3, DYNO_BINS, DYNO_MAX_RPM, DYNO_MIN_RPM, HOLD_RPM_RANGE, KNOCK_LAMBDA,
+    KNOCK_SPARK_OFFSET_DEG, LAMBDA_RANGE, PV_POINTS, SCOPE_LEN, SharedControls, SPARK_OFFSET_RANGE_DEG,
+    STROKE_M, StrokePhase, TelemetrySnapshot, TRUMPET_MAX_M, TRUMPET_MIN_M, V_ANGLE_DEG,
 };
 
 // 2000s F1 Telemetry Workstation Palette (Machined Gunmetal & Phosphor CRT/LCD)
@@ -186,12 +187,15 @@ impl FormulaApp {
                 ctrl.throttle = (ctrl.throttle - 2.2 * dt).clamp(0.0, 1.0);
             }
             if i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::X) {
-                if !matches!(
-                    ctrl.bench_mode,
-                    BenchMode::TrackManualGearbox | BenchMode::MonzaHotlapAuto
-                ) {
+                // Paddling up during the auto lap hands the car over to the player
+                if ctrl.bench_mode != BenchMode::TrackManualGearbox {
+                    let was_lap = ctrl.bench_mode == BenchMode::MonzaHotlapAuto;
                     ctrl.bench_mode = BenchMode::TrackManualGearbox;
-                    ctrl.requested_gear = match_gear_for_speed(snap.speed_kmh);
+                    ctrl.requested_gear = if was_lap {
+                        (snap.gear + 1).clamp(1, 7)
+                    } else {
+                        match_gear_for_speed(snap.speed_kmh)
+                    };
                 } else {
                     ctrl.requested_gear = (ctrl.requested_gear + 1).min(7);
                 }
@@ -204,6 +208,7 @@ impl FormulaApp {
                     if ctrl.requested_gear <= 1 && snap.speed_kmh < 25.0 {
                         ctrl.bench_mode = BenchMode::FreeRev;
                     } else {
+                        ctrl.bench_mode = BenchMode::TrackManualGearbox;
                         ctrl.requested_gear = ctrl.requested_gear.saturating_sub(1).max(1);
                     }
                 }
@@ -215,13 +220,7 @@ impl FormulaApp {
                 ctrl.muted = !ctrl.muted;
             }
             if i.key_pressed(egui::Key::Q) {
-                ctrl.coolant_heater_on = true;
-                ctrl.oil_heater_on = true;
-                ctrl.n2_pressure_bar = 165.0;
-                ctrl.fuel_pump_on = true;
-                ctrl.ignition_on = true;
-                ctrl.starter_active = false;
-                ctrl.quick_start_trigger = true;
+                ctrl.request_quick_start();
             }
             if i.modifiers.ctrl && i.key_pressed(egui::Key::F) {
                 ctrl.coolant_heater_on = true;
@@ -335,11 +334,17 @@ impl eframe::App for FormulaApp {
                     Pos2::new(full_rect.right() - 18.0, full_rect.bottom() - 32.0),
                 );
 
+                let ecu_rect = Rect::from_min_size(
+                    Pos2::new(full_rect.left() + 18.0, full_rect.bottom() - 32.0 - ECU_CARD_SIZE.y),
+                    ECU_CARD_SIZE,
+                );
+
                 let pointer_pos = ctx.input(|i| i.pointer.interact_pos());
                 let hover_pos = ctx.input(|i| i.pointer.hover_pos());
                 let pos_over_hud = |p: Pos2| {
                     throttle_hit_rect.contains(p)
                         || right_hud_rect.contains(p)
+                        || ecu_rect.contains(p)
                         || p.y < full_rect.top() + 58.0
                         || p.y > full_rect.bottom() - 24.0
                 };
@@ -494,6 +499,9 @@ impl eframe::App for FormulaApp {
                     &mut ctrl,
                     &mut self.dragging_throttle_bar,
                 );
+
+                // 6b. ECU TUNING & RPM-HOLD CARD
+                draw_ecu_card(ui, &painter, ecu_rect, &snap, &mut ctrl);
 
                 // 7. RIGHT-SIDE CLEAN TELEMETRY GRAPHS
                 draw_right_hud(ui, right_hud_rect, &snap, &mut ctrl, &mut self.diag_plot);
@@ -2775,6 +2783,171 @@ fn draw_vertical_throttle_slider(
     );
 }
 
+const ECU_CARD_SIZE: Vec2 = Vec2::new(306.0, 122.0);
+const PV_MAX_BAR: f32 = 150.0; // full spark advance peaks near 140 bar
+
+fn draw_ecu_card(
+    ui: &mut egui::Ui,
+    p: &egui::Painter,
+    card_rect: Rect,
+    snap: &TelemetrySnapshot,
+    ctrl: &mut SharedControls,
+) {
+    draw_bevel_panel(p, card_rect, bg_card());
+    let hdr = draw_module_header(p, card_rect, "CH.03", "ECU");
+
+    let base_rect = Rect::from_min_size(Pos2::new(hdr.right() - 43.0, hdr.top() + 2.0), Vec2::new(39.0, 16.0));
+    if ecu_button(ui, p, base_rect, "ecu_base", "BASE", false, None) {
+        ctrl.reset_ecu_tune();
+    }
+
+    let row = |i: usize| {
+        Rect::from_min_size(
+            Pos2::new(card_rect.left() + 10.0, hdr.bottom() + 4.0 + i as f32 * 24.0),
+            Vec2::new(card_rect.width() - 20.0, 22.0),
+        )
+    };
+
+    let lambda_txt = format!("{:.2}", ctrl.lambda_target);
+    if let Some(v) =
+        ecu_slider(ui, p, row(0), "LAMBDA", &lambda_txt, ctrl.lambda_target, LAMBDA_RANGE, Some(KNOCK_LAMBDA), true)
+    {
+        ctrl.lambda_target = (v * 100.0).round() / 100.0;
+    }
+
+    let spark_txt = format!("{:+.1}°", ctrl.spark_offset_deg);
+    if let Some(v) = ecu_slider(
+        ui,
+        p,
+        row(1),
+        "SPARK",
+        &spark_txt,
+        ctrl.spark_offset_deg,
+        SPARK_OFFSET_RANGE_DEG,
+        Some(KNOCK_SPARK_OFFSET_DEG),
+        true,
+    ) {
+        ctrl.spark_offset_deg = (v * 2.0).round() / 2.0;
+    }
+
+    // Trumpets: dragging the fader takes manual control, [AUTO] hands it back to the ECU
+    let shown_mm = if ctrl.trumpets_auto {
+        snap.trumpet_length_mm
+    } else {
+        ctrl.manual_trumpet_mm
+    };
+    let trumpet_range = (TRUMPET_MIN_M * 1000.0, TRUMPET_MAX_M * 1000.0);
+    let trumpet_txt = format!("{shown_mm:.0} mm");
+    if let Some(v) =
+        ecu_slider(ui, p, row(2), "TRUMPET", &trumpet_txt, shown_mm, trumpet_range, None, !ctrl.trumpets_auto)
+    {
+        ctrl.trumpets_auto = false;
+        ctrl.manual_trumpet_mm = v.round();
+    }
+    let auto_led = if ctrl.trumpets_auto { ACCENT_GREEN } else { Color32::from_rgb(24, 62, 42) };
+    if ecu_button(ui, p, ecu_button_rect(row(2)), "ecu_auto", "AUTO", ctrl.trumpets_auto, Some(auto_led)) {
+        ctrl.trumpets_auto = !ctrl.trumpets_auto;
+        ctrl.manual_trumpet_mm = snap.trumpet_length_mm.round();
+    }
+
+    // Dyno brake RPM hold: pins engine speed so tuning changes show up directly in BHP
+    let hold_on = ctrl.bench_mode == BenchMode::DynoRpmHold;
+    let hold_txt = format!("{:.1}k", ctrl.dyno_hold_rpm * 0.001);
+    if let Some(v) =
+        ecu_slider(ui, p, row(3), "RPM HOLD", &hold_txt, ctrl.dyno_hold_rpm, HOLD_RPM_RANGE, None, hold_on)
+    {
+        ctrl.dyno_hold_rpm = (v / 100.0).round() * 100.0;
+    }
+    let hold_led = if hold_on { ACCENT_CYAN } else { Color32::from_rgb(24, 52, 68) };
+    if ecu_button(ui, p, ecu_button_rect(row(3)), "ecu_hold", "HOLD", hold_on, Some(hold_led)) {
+        if hold_on {
+            ctrl.bench_mode = BenchMode::FreeRev;
+        } else {
+            if !snap.is_running {
+                ctrl.request_quick_start();
+            }
+            ctrl.bench_mode = BenchMode::DynoRpmHold;
+        }
+    }
+}
+
+/// Slot at the right end of an ECU row for its optional toggle button
+fn ecu_button_rect(row: Rect) -> Rect {
+    Rect::from_center_size(Pos2::new(row.right() - 23.0, row.center().y), Vec2::new(46.0, 18.0))
+}
+
+fn ecu_button(
+    ui: &mut egui::Ui,
+    p: &egui::Painter,
+    rect: Rect,
+    id: &str,
+    label: &str,
+    active: bool,
+    led: Option<Color32>,
+) -> bool {
+    let resp = ui.interact(rect, ui.id().with(id), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    draw_hw_button(p, rect, label, active, resp.hovered(), led);
+    resp.clicked()
+}
+
+/// Labelled horizontal fader. Values past `danger_from` are marked red. Returns the new value while dragged.
+#[allow(clippy::too_many_arguments)]
+fn ecu_slider(
+    ui: &mut egui::Ui,
+    p: &egui::Painter,
+    row: Rect,
+    label: &str,
+    value_txt: &str,
+    value: f64,
+    (min, max): (f64, f64),
+    danger_from: Option<f64>,
+    active: bool,
+) -> Option<f64> {
+    let cy = row.center().y;
+    let well = Rect::from_min_max(Pos2::new(row.left() + 58.0, cy - 5.0), Pos2::new(row.right() - 104.0, cy + 5.0));
+    let track = well.shrink2(Vec2::new(4.0, 2.0));
+    let to_x = |v: f64| track.left() + ((v - min) / (max - min)).clamp(0.0, 1.0) as f32 * track.width();
+
+    let resp = ui.interact(well.expand2(Vec2::new(4.0, 5.0)), ui.id().with(("ecu", label)), Sense::click_and_drag());
+    if resp.hovered() || resp.dragged() {
+        ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+    }
+
+    let in_danger = danger_from.is_some_and(|d| value > d);
+    p.text(Pos2::new(row.left(), cy), Align2::LEFT_CENTER, label, FontId::monospace(9.5), TEXT_MUTED);
+    draw_inset_well(p, well, BG_WELL);
+    if let Some(d) = danger_from {
+        let zone = Rect::from_min_max(Pos2::new(to_x(d), track.top()), track.right_bottom());
+        p.rect_filled(zone, Rounding::ZERO, Color32::from_rgb(78, 26, 26));
+    }
+    let thumb_col = if in_danger {
+        ACCENT_RED
+    } else if active {
+        ACCENT_CYAN
+    } else {
+        TEXT_MUTED
+    };
+    let thumb = Rect::from_center_size(Pos2::new(to_x(value), cy), Vec2::new(5.0, 14.0));
+    draw_bevel_panel(p, thumb, thumb_col);
+    p.text(
+        Pos2::new(well.right() + 8.0, cy),
+        Align2::LEFT_CENTER,
+        value_txt,
+        FontId::monospace(10.0),
+        if in_danger { ACCENT_RED } else { TEXT_PRIMARY },
+    );
+
+    if !(resp.clicked() || resp.dragged()) {
+        return None;
+    }
+    let pos = resp.interact_pointer_pos()?;
+    let norm = ((pos.x - track.left()) / track.width()).clamp(0.0, 1.0) as f64;
+    Some(min + norm * (max - min))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_footer_prompt(
     ui: &mut egui::Ui,
@@ -2825,6 +2998,22 @@ fn draw_footer_prompt(
         ("STEP 3/4: CLICK 3D V-VALLEY FUEL RAIL TO ARM FUEL & IGNITION".to_string(), ACCENT_AMBER)
     } else if !snap.is_running {
         ("STEP 4/4: CLICK & HOLD 3D REAR AIR STARTER TO CRANK V10".to_string(), ACCENT_GREEN)
+    } else if snap.knock_active {
+        ("DETONATION: BACK OFF SPARK, RICHEN LAMBDA OR LIFT — THE BORES ARE WEARING".to_string(), ACCENT_RED)
+    } else if snap.bore_health < 0.80 {
+        (
+            format!("ENGINE WORN ({:.0}% HEALTH): DOWN ON POWER — [ESC] TO REBUILD", snap.bore_health * 100.0),
+            ACCENT_RED,
+        )
+    } else if ctrl.bench_mode == BenchMode::MonzaHotlapAuto {
+        (
+            format!(
+                "MONZA AUTO LAP: {} ({:.0} m)  |  [Z/X] TAKE OVER  |  [N] STOP",
+                snap.monza_sector_name.to_uppercase(),
+                snap.monza_dist_m
+            ),
+            ACCENT_CYAN,
+        )
     } else {
         ("MMB DRAG: ORBIT 3D VIEW  |  SCROLL: ZOOM  |  [R] RESET VIEW  |  [ESC] RESET RIG".to_string(), TEXT_MUTED)
     };
@@ -2896,7 +3085,7 @@ fn draw_right_hud(
         ui.add_space(8.0);
         draw_vitals_strip(ui, snap, ctrl);
         ui.add_space(8.0);
-        draw_drag_toggle(ui, ctrl);
+        draw_rig_mode_strip(ui, snap, ctrl);
         ui.add_space(8.0);
         draw_audio_strip(ui, ctrl);
     });
@@ -3237,8 +3426,8 @@ fn draw_diag_card(ui: &mut egui::Ui, snap: &TelemetrySnapshot, diag_plot: &mut D
 
     match *diag_plot {
         DiagnosticPlot::PvDiagram => {
-            for &(pr_tick, lbl) in &[(25.0_f32, "25"), (50.0_f32, "50"), (75.0_f32, "75"), (100.0_f32, "100")] {
-                let y = pad.bottom() - (pr_tick / 105.0) * pad.height();
+            for &(pr_tick, lbl) in &[(50.0_f32, "50"), (100.0_f32, "100"), (150.0_f32, "150")] {
+                let y = pad.bottom() - (pr_tick / PV_MAX_BAR) * pad.height();
                 p.line_segment(
                     [Pos2::new(pad.left() + 1.0, y), Pos2::new(pad.right() - 1.0, y)],
                     Stroke::new(0.6_f32, Color32::from_rgb(16, 23, 31)),
@@ -3250,7 +3439,7 @@ fn draw_diag_card(ui: &mut egui::Ui, snap: &TelemetrySnapshot, diag_plot: &mut D
             let v_max = ((CLEARANCE_VOL_M3 + DISP_VOL_M3) * 1e6) as f32 * 1.03;
             let map_pt = |v: f32, pr: f32| -> Pos2 {
                 let nx = ((v - v_min) / (v_max - v_min)).clamp(0.0, 1.0);
-                let ny = (pr / 105.0).clamp(0.0, 1.0);
+                let ny = (pr / PV_MAX_BAR).clamp(0.0, 1.0);
                 Pos2::new(pad.left() + nx * pad.width(), pad.bottom() - ny * pad.height())
             };
             let pts: Vec<Pos2> = snap.pv_trace.iter().map(|&(v, pr)| map_pt(v, pr)).collect();
@@ -3314,9 +3503,10 @@ fn draw_vitals_strip(ui: &mut egui::Ui, snap: &TelemetrySnapshot, ctrl: &SharedC
         ("EGT", format!("{:.0}°C", snap.egt_c), snap.egt_c > 980.0),
         ("VALVE N2", format!("{:.0} b", ctrl.n2_pressure_bar), snap.valve_float_active),
         ("TRUMPET", format!("{:.0} mm", snap.trumpet_length_mm), false),
+        ("HEALTH", format!("{:.0}%", snap.bore_health * 100.0), snap.bore_health < 0.80),
     ];
     let inner = rect.shrink2(Vec2::new(4.0, 4.0));
-    let cw = inner.width() / 4.0;
+    let cw = inner.width() / cells.len() as f32;
     for (i, (lbl, val, warn)) in cells.iter().enumerate() {
         let cell_rect = Rect::from_min_max(
             Pos2::new(inner.left() + i as f32 * cw + 2.0, inner.top()),
@@ -3346,7 +3536,7 @@ fn draw_vitals_strip(ui: &mut egui::Ui, snap: &TelemetrySnapshot, ctrl: &SharedC
     }
 }
 
-fn draw_drag_toggle(ui: &mut egui::Ui, ctrl: &mut SharedControls) {
+fn draw_rig_mode_strip(ui: &mut egui::Ui, snap: &TelemetrySnapshot, ctrl: &mut SharedControls) {
     let strip_w = ui.available_width().max(290.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(strip_w, 30.0), Sense::hover());
     let p = ui.painter_at(rect);
@@ -3364,6 +3554,33 @@ fn draw_drag_toggle(ui: &mut egui::Ui, ctrl: &mut SharedControls) {
         "RIG MODE",
         FontId::monospace(9.5),
         TEXT_MUTED,
+    );
+
+    let lap_rect = Rect::from_center_size(Pos2::new(rect.right() - 176.0, cy), Vec2::new(64.0, 20.0));
+    let lap_resp = ui.interact(lap_rect, ui.id().with("monza_auto_lap"), Sense::click());
+    let lap_on = ctrl.bench_mode == BenchMode::MonzaHotlapAuto;
+    if lap_resp.clicked() {
+        if lap_on {
+            ctrl.bench_mode = BenchMode::FreeRev;
+        } else {
+            if !snap.is_running {
+                ctrl.request_quick_start();
+            }
+            ctrl.bench_mode = BenchMode::MonzaHotlapAuto;
+            ctrl.requested_gear = match_gear_for_speed(snap.speed_kmh);
+            ctrl.track_drag_enabled = true;
+        }
+    }
+    if lap_resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    draw_hw_button(
+        &p,
+        lap_rect,
+        "MONZA",
+        lap_on,
+        lap_resp.hovered(),
+        Some(if lap_on { ACCENT_AMBER } else { Color32::from_rgb(70, 50, 20) }),
     );
 
     let bench_rect = Rect::from_center_size(Pos2::new(rect.right() - 108.0, cy), Vec2::new(64.0, 20.0));
