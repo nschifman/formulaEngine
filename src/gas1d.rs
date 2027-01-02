@@ -12,7 +12,7 @@
 use crate::sim::{gas_gamma, h_spec, orifice_flow_cda, temp_from_h_spec, CV_A, CV_B, R_AIR};
 
 /// Total cells in the network, including one inert spacer cell after each pipe
-pub const NET_CELLS: usize = 352;
+pub const NET_CELLS: usize = 376;
 const NET_FACES: usize = NET_CELLS + 1;
 
 const T_MIN: f32 = 150.0;

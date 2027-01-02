@@ -2,6 +2,7 @@
 
 mod gas1d;
 mod sim;
+mod sound;
 mod ui;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};

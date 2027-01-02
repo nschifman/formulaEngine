@@ -1,6 +1,7 @@
 use crate::gas1d::{
     end_to_end, end_to_reservoir, junction, wall, End, Pipe, PipeNet, Reservoir, OPEN_PASSES, VALVE_PASSES,
 };
+use crate::sound::{BankFlow, EngineSound};
 use std::f64::consts::PI;
 
 pub const NUM_CYL: usize = 10;
@@ -368,9 +369,6 @@ impl Default for TelemetrySnapshot {
     }
 }
 
-/// Engine-Sim IR file (MIT-licensed from ange-yaghi/engine-sim)
-const IR_WAV_BYTES: &[u8] = include_bytes!("../assets/minimal_muffling_01.wav");
-
 /// Exhaust primary lengths (m): five slightly unequal pipes per bank into a 5-into-1 collector
 const PRIMARY_LEN_M: [f64; NUM_CYL] = [0.40, 0.39, 0.38, 0.37, 0.36, 0.40, 0.39, 0.38, 0.37, 0.36];
 const PRIMARY_AREA_M2: f64 = 0.0023;
@@ -431,7 +429,8 @@ const FUEL_EVAPORATION: f64 = 350.0e3 * 0.6;
 const PORT_CELLS: usize = 4;
 const TRUMPET_CELLS: usize = 8;
 const PRIMARY_CELLS: usize = 16;
-const TAILPIPE_CELLS: usize = 18;
+/// Finer than gas exchange needs: loud pulses steepen towards shocks here, and that edge is audible
+const TAILPIPE_CELLS: usize = 32;
 /// Physics runs at least this often whatever the sound card's rate
 const MIN_PHYSICS_HZ: f64 = 90_000.0;
 
@@ -446,7 +445,6 @@ const HEADER_HEAT_CAPACITY: f64 = 1_900.0;
 
 const AIRBOX_VOLUME_M3: f64 = 0.010;
 const AIRBOX_INLET_CDA_M2: f64 = 0.013;
-const EXHAUST_SOUND_GAIN: f64 = 37_500.0;
 
 /// Lotus-style "Happy Birthday" ECU pitch governor table (Key of A Major, RPM = 12 * f_Hz)
 const BIRTHDAY_NOTES: [(f64, f64); 25] = [
@@ -629,308 +627,6 @@ impl Cylinder {
     }
 }
 
-/// 4th-order Butterworth low-pass filter (ported from engine-sim's ButterworthLowPassFilter)
-#[derive(Clone, Copy)]
-struct ButterworthLP {
-    a: [f64; 5],
-    f4: f64,
-    x: [f64; 4],
-    y: [f64; 4],
-}
-
-impl ButterworthLP {
-    fn new(cutoff_hz: f64, sample_rate: f64) -> Self {
-        let fc = cutoff_hz.clamp(sample_rate * 0.001, sample_rate * 0.46);
-        let f = (PI * fc / sample_rate).tan();
-        let f2 = f * f;
-        let f3 = f2 * f;
-        let f4 = f2 * f2;
-        let m = -2.0 * (5.0 * PI / 8.0).cos();
-        let n = -2.0 * (7.0 * PI / 8.0).cos();
-
-        let a0 = 1.0 + (m + n) * f + (2.0 + n * m) * f2 + (m + n) * f3 + f4;
-        let a = [
-            a0,
-            (-4.0 - 2.0 * (n + m) * f + 2.0 * (m + n) * f3 + 4.0 * f4) / a0,
-            (6.0 - 2.0 * (2.0 + m * n) * f2 + 6.0 * f4) / a0,
-            (-4.0 + 2.0 * (m + n) * f - 2.0 * (m + n) * f3 + 4.0 * f4) / a0,
-            (1.0 - (n + m) * f + (2.0 + m * n) * f2 - (m + n) * f3 + f4) / a0,
-        ];
-        Self {
-            a,
-            f4,
-            x: [0.0; 4],
-            y: [0.0; 4],
-        }
-    }
-
-    #[inline]
-    fn fast_f(&mut self, sample: f32) -> f32 {
-        let s = sample as f64;
-        let n = (self.f4 / self.a[0])
-            * (s + 4.0 * self.x[0] + 6.0 * self.x[1] + 4.0 * self.x[2] + self.x[3]);
-        let d = -self.a[1] * self.y[0]
-            - self.a[2] * self.y[1]
-            - self.a[3] * self.y[2]
-            - self.a[4] * self.y[3];
-        let y = n + d;
-
-        self.x[3] = self.x[2];
-        self.x[2] = self.x[1];
-        self.x[1] = self.x[0];
-        self.x[0] = s;
-
-        self.y[3] = self.y[2];
-        self.y[2] = self.y[1];
-        self.y[1] = self.y[0];
-        self.y[0] = y;
-
-        y as f32
-    }
-}
-
-/// 1st-order DC blocking low-pass filter (ported from engine-sim's LowPassFilter)
-#[derive(Clone, Copy)]
-struct LowPassFilter {
-    alpha: f32,
-    y: f32,
-}
-
-impl LowPassFilter {
-    fn new(cutoff_hz: f64, sample_rate: f64) -> Self {
-        let dt = 1.0 / sample_rate;
-        let rc = 1.0 / (cutoff_hz * 2.0 * PI);
-        let alpha = (dt / (rc + dt)) as f32;
-        Self { alpha, y: 0.0 }
-    }
-
-    #[inline]
-    fn fast_f(&mut self, sample: f32) -> f32 {
-        self.y += self.alpha * (sample - self.y);
-        self.y
-    }
-}
-
-/// Phase jitter filter (ported from engine-sim's JitterFilter)
-struct JitterFilter {
-    history: [f32; 10],
-    offset: usize,
-    jitter_scale: f32,
-    noise_lp: ButterworthLP,
-}
-
-impl JitterFilter {
-    fn new(cutoff_hz: f64, sample_rate: f64, jitter_scale: f32) -> Self {
-        Self {
-            history: [0.0; 10],
-            offset: 0,
-            jitter_scale,
-            noise_lp: ButterworthLP::new(cutoff_hz, sample_rate),
-        }
-    }
-
-    #[inline]
-    fn fast_f(&mut self, sample: f32, uniform_0_1: f32) -> f32 {
-        self.history[self.offset] = sample;
-        self.offset = (self.offset + 1) % 10;
-
-        let raw_s = 0.6 + uniform_0_1 * 8.0 * self.jitter_scale;
-        let s = self.noise_lp.fast_f(raw_s).clamp(0.1, 8.9);
-        let s0 = s.floor() as usize;
-        let s1 = s.ceil() as usize;
-        let frac = s - s0 as f32;
-
-        let i0 = (self.offset + s0) % 10;
-        let i1 = (self.offset + s1) % 10;
-        self.history[i0] * (1.0 - frac) + self.history[i1] * frac
-    }
-}
-
-/// Real-time FIR impulse response convolver (ported from engine-sim's ConvolutionFilter)
-struct ConvolutionFilter {
-    kernel: Vec<f32>,
-    history: Vec<f32>,
-    ptr: usize,
-    len: usize,
-}
-
-impl ConvolutionFilter {
-    fn from_wav_bytes(bytes: &[u8], target_sr: f64, volume: f32, max_taps: usize) -> Self {
-        let mut wav_sr = 44100.0_f64;
-        let mut raw_samples = Vec::<f32>::new();
-
-        if bytes.len() > 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
-            let mut pos = 12usize;
-            while pos + 8 <= bytes.len() {
-                let id = &bytes[pos..pos + 4];
-                let size = u32::from_le_bytes([
-                    bytes[pos + 4],
-                    bytes[pos + 5],
-                    bytes[pos + 6],
-                    bytes[pos + 7],
-                ]) as usize;
-                let data_start = pos + 8;
-                let data_end = (data_start + size).min(bytes.len());
-                if id == b"fmt " && data_end - data_start >= 16 {
-                    wav_sr = u32::from_le_bytes([
-                        bytes[data_start + 4],
-                        bytes[data_start + 5],
-                        bytes[data_start + 6],
-                        bytes[data_start + 7],
-                    ]) as f64;
-                } else if id == b"data" {
-                    for chunk in bytes[data_start..data_end].chunks_exact(2) {
-                        let s = i16::from_le_bytes([chunk[0], chunk[1]]);
-                        raw_samples.push(s as f32 / i16::MAX as f32);
-                    }
-                }
-                pos = data_start + size + (size & 1);
-            }
-        }
-
-        if raw_samples.is_empty() {
-            raw_samples.push(1.0);
-        }
-
-        // Linearly resample IR from WAV rate (44.1 kHz) to host WASAPI rate (e.g. 48 kHz)
-        let ratio = wav_sr / target_sr.max(8000.0);
-        let resampled_len = ((raw_samples.len() as f64 / ratio).floor() as usize).clamp(1, max_taps);
-        let mut kernel = Vec::with_capacity(resampled_len);
-        for i in 0..resampled_len {
-            let src_pos = i as f64 * ratio;
-            let idx = (src_pos.floor() as usize).min(raw_samples.len() - 1);
-            let next = (idx + 1).min(raw_samples.len() - 1);
-            let frac = (src_pos - idx as f64) as f32;
-            let val = raw_samples[idx] * (1.0 - frac) + raw_samples[next] * frac;
-            kernel.push(val * volume);
-        }
-
-        let len = kernel.len();
-        Self {
-            kernel,
-            history: vec![0.0; len * 2],
-            ptr: 0,
-            len,
-        }
-    }
-
-    #[inline]
-    fn fast_f(&mut self, sample: f32) -> f32 {
-        self.ptr = if self.ptr == 0 { self.len - 1 } else { self.ptr - 1 };
-        self.history[self.ptr] = sample;
-        self.history[self.ptr + self.len] = sample;
-        let h = &self.history[self.ptr..self.ptr + self.len];
-        // 32 independent running sums let the CPU work on many taps at once
-        const LANES: usize = 32;
-        let mut sums = [0.0_f32; LANES];
-        let mut k_chunks = self.kernel.chunks_exact(LANES);
-        let mut h_chunks = h.chunks_exact(LANES);
-        for (kc, hc) in (&mut k_chunks).zip(&mut h_chunks) {
-            for n in 0..LANES {
-                sums[n] += kc[n] * hc[n];
-            }
-        }
-        let mut acc: f32 = sums.iter().sum();
-        for (&k, &s) in k_chunks.remainder().iter().zip(h_chunks.remainder().iter()) {
-            acc += k * s;
-        }
-        acc
-    }
-}
-
-/// Auto-gain RMS/peak limiter (keeps WOT transients from ducking gain below off-throttle)
-struct LevelingFilter {
-    peak: f32,
-    rms_sq: f32,
-    attenuation: f32,
-    target: f32,
-    max_level: f32,
-    min_level: f32,
-}
-
-impl LevelingFilter {
-    fn new(target: f32, max_level: f32, min_level: f32) -> Self {
-        Self {
-            peak: target,
-            rms_sq: (target * 0.35) * (target * 0.35),
-            attenuation: 1.0,
-            target,
-            max_level,
-            min_level,
-        }
-    }
-
-    #[inline]
-    fn update_gain(&mut self, l: f32, r: f32, throttle_load: f32) -> f32 {
-        let mag = l.abs().max(r.abs());
-        let sq = 0.5 * (l * l + r * r);
-        // Duck quickly when the engine gets louder (throttle stabs), recover slowly
-        let k = if sq > self.rms_sq { 0.0030 } else { 0.0008 };
-        self.rms_sq += k * (sq - self.rms_sq);
-        let rms_env = self.rms_sq.sqrt() * 2.2;
-        self.peak *= 0.9997;
-        if mag > self.peak {
-            self.peak = 0.985 * self.peak + 0.015 * mag;
-        }
-        let detector = (0.25 * self.peak + 0.75 * rms_env).max(1e-9);
-        let eff_target = self.target * (0.42 + 0.68 * throttle_load);
-        let raw = (eff_target / detector).clamp(self.min_level, self.max_level);
-        self.attenuation = 0.995 * self.attenuation + 0.005 * raw;
-        self.attenuation
-    }
-}
-
-struct SynthChannel {
-    antialiasing: ButterworthLP,
-    jitter: JitterFilter,
-    dc_filter: LowPassFilter,
-    air_noise_lp: ButterworthLP,
-    convolution: ConvolutionFilter,
-    prev_in: f32,
-}
-
-impl SynthChannel {
-    fn new(sample_rate: f64) -> Self {
-        Self {
-            antialiasing: ButterworthLP::new(4800.0, sample_rate),
-            jitter: JitterFilter::new(10000.0, sample_rate, 0.10),
-            dc_filter: LowPassFilter::new(90.0, sample_rate),
-            air_noise_lp: ButterworthLP::new(2600.0, sample_rate),
-            convolution: ConvolutionFilter::from_wav_bytes(IR_WAV_BYTES, sample_rate, 0.01, 2048),
-            prev_in: 0.0,
-        }
-    }
-
-    #[inline]
-    fn process(
-        &mut self,
-        raw_signal: f32,
-        sample_rate: f32,
-        u01: f32,
-        white_n: f32,
-        throttle_load: f32,
-    ) -> f32 {
-        let aa = self.antialiasing.fast_f(raw_signal);
-        let f_in = self.jitter.fast_f(aa, u01);
-        let f_dc = self.dc_filter.fast_f(f_in);
-        let f = f_in - f_dc;
-        let f_p = (f_in - self.prev_in) * sample_rate;
-        self.prev_in = f_in;
-
-        let r = self.air_noise_lp.fast_f(white_n);
-        let noise_amt = 0.15 + 0.70 * throttle_load;
-        let r_mixed = (1.0 - noise_amt) + noise_amt * r;
-        let df_f_mix = 0.006 + 0.020 * throttle_load;
-        let mut v_in = f_p * df_f_mix + f * r_mixed * (1.0 - df_f_mix);
-        if !v_in.is_finite() || v_in.is_subnormal() {
-            v_in = 0.0;
-        }
-        let wet = self.convolution.fast_f(v_in);
-        let dry_gain = 0.0005 + 0.0014 * throttle_load;
-        wet * 0.92 + v_in * dry_gain
-    }
-}
-
 pub struct EngineSim {
     sample_rate: f64,
     cylinders: [Cylinder; NUM_CYL],
@@ -990,14 +686,9 @@ pub struct EngineSim {
     airbox: Plenum,
     pipes: Pipework,
     wall_probe: usize,
-    /// Gas leaving each tailpipe and entering the trumpets of each bank (kg/s), averaged over a sample
-    tail_flow: [f64; 2],
-    mouth_flow: [f64; 2],
-    synth_ch: [SynthChannel; 2],
-    out_antialias_l: ButterworthLP,
-    out_antialias_r: ButterworthLP,
-    leveler: LevelingFilter,
-    audio_throttle_load: f32,
+    /// Flow at each bank's open pipe ends, averaged over a sample
+    bank_flow: [BankFlow; 2],
+    sound: EngineSound,
     exhaust_flame: f64,
     rng_state: u32,
     starter_phase: f64,
@@ -1077,13 +768,8 @@ impl EngineSim {
             airbox: Plenum::new(AIRBOX_VOLUME_M3),
             pipes: Pipework::new(TRUMPET_MAX_M),
             wall_probe: 0,
-            tail_flow: [0.0; 2],
-            mouth_flow: [0.0; 2],
-            synth_ch: [SynthChannel::new(sr_safe), SynthChannel::new(sr_safe)],
-            out_antialias_l: ButterworthLP::new(sr_safe * 0.45, sr_safe),
-            out_antialias_r: ButterworthLP::new(sr_safe * 0.45, sr_safe),
-            leveler: LevelingFilter::new(28000.0, 1.9, 1.0e-6),
-            audio_throttle_load: 0.0,
+            bank_flow: [BankFlow::default(); 2],
+            sound: EngineSound::new(sr_safe),
             exhaust_flame: 0.0,
             rng_state: 0x1357_2468,
             starter_phase: 0.0,
@@ -1113,7 +799,6 @@ impl EngineSim {
         self.cold_seized = false;
         self.omega_rad_s = (ctrl.idle_rpm_target * 2.0 * PI / 60.0).max(400.0);
         self.idle_integral = IDLE_START_THROTTLE;
-        self.audio_throttle_load = 0.05;
         self.plenum_pressure_pa = 32_000.0;
         self.airbox = Plenum::new(AIRBOX_VOLUME_M3);
         for i in 0..NUM_CYL {
@@ -1157,7 +842,6 @@ impl EngineSim {
         self.shift_sync_timer = 0.0;
         self.blip_timer = 0.0;
         self.shift_cooldown = 0.0;
-        self.audio_throttle_load = 0.0;
         self.exhaust_flame = 0.0;
         self.firing_work_buf = [0.0; NUM_CYL];
         self.firing_angle_buf = [0.0; NUM_CYL];
@@ -1169,14 +853,11 @@ impl EngineSim {
 
         self.airbox = Plenum::new(AIRBOX_VOLUME_M3);
         self.pipes = Pipework::new(self.trumpet_length_m);
-        self.tail_flow = [0.0; 2];
-        self.mouth_flow = [0.0; 2];
+        self.bank_flow = [BankFlow::default(); 2];
         for c in &mut self.cylinders {
             *c = Cylinder::new(c.firing_offset_rad);
         }
-        let sr = self.sample_rate;
-        self.synth_ch = [SynthChannel::new(sr), SynthChannel::new(sr)];
-        self.leveler = LevelingFilter::new(28000.0, 1.9, 1.0e-6);
+        self.sound = EngineSound::new(self.sample_rate);
         self.starter_phase = 0.0;
         self.sync_cylinders_kinematics();
     }
@@ -1288,44 +969,21 @@ impl EngineSim {
         let substeps = (MIN_PHYSICS_HZ / self.sample_rate).ceil().max(1.0) as usize;
         let dt = 1.0 / (self.sample_rate * substeps as f64);
 
-        self.tail_flow = [0.0; 2];
-        self.mouth_flow = [0.0; 2];
+        self.bank_flow = [BankFlow::default(); 2];
         for _ in 0..substeps {
             self.step_physics_substep(dt, ctrl);
         }
 
-        // Write gas-dynamic exhaust & intake pulses into synthesizer channels
-        let attenuation = (self.omega_rad_s.abs() / 40.0).clamp(0.0, 1.0);
-        let attenuation_3 = attenuation * attenuation * attenuation;
-        let target_load = self.effective_throttle.clamp(0.0, 1.0) as f32;
-        self.audio_throttle_load += (target_load - self.audio_throttle_load) * 0.0014;
-        let throttle_load = self.audio_throttle_load;
-
-        // An open pipe end radiates sound through the gas it pushes in and out. Everything that shapes
-        // the pulses on the way there (pipe lengths, merging, reflections) has already happened.
-        let mut staging = [0.0_f32; 2];
-        for bank in 0..2 {
-            let tail = self.tail_flow[bank] / substeps as f64;
-            let mouth = self.mouth_flow[bank] / substeps as f64;
-            staging[bank] = (attenuation_3 * EXHAUST_SOUND_GAIN * (tail + 0.25 * mouth)) as f32;
+        // Everything that shapes the pulses inside the engine (pipe lengths, merging, reflections) has
+        // already happened; what is left is how the open pipe ends sound from outside
+        for flow in &mut self.bank_flow {
+            flow.tail_m3_s /= substeps as f64;
+            flow.tail_m_s /= substeps as f64;
+            flow.mouth_m3_s /= substeps as f64;
         }
-
-        let sr_f32 = self.sample_rate as f32;
-        let u_shared = 0.5 + 0.5 * self.fast_noise();
-        let w0 = self.fast_noise();
-        let w1 = self.fast_noise();
-        let w_shared0 = 0.75 * w0 + 0.25 * w1;
-        let w_shared1 = 0.75 * w1 + 0.25 * w0;
-
-        let v0 = self.synth_ch[0].process(staging[0], sr_f32, u_shared, w_shared0, throttle_load);
-        let v1 = self.synth_ch[1].process(staging[1], sr_f32, u_shared, w_shared1, throttle_load);
-
-        let aa_l = self.out_antialias_l.fast_f(v0 * 0.72 + v1 * 0.28);
-        let aa_r = self.out_antialias_r.fast_f(v1 * 0.72 + v0 * 0.28);
-
-        let level_gain = self.leveler.update_gain(aa_l, aa_r, throttle_load);
-        let norm_scale = (level_gain / 32768.0)
-            * if ctrl.muted { 0.0 } else { ctrl.master_volume };
+        let turning = (self.omega_rad_s.abs() / 40.0).clamp(0.0, 1.0).powi(3) as f32;
+        let heard = self.sound.process(&self.bank_flow, turning);
+        let volume = if ctrl.muted { 0.0 } else { ctrl.master_volume };
 
         // External pneumatic starter gun turbine sound
         let rpm = (self.omega_rad_s * 60.0 / (2.0 * PI)).max(0.0);
@@ -1338,16 +996,15 @@ impl EngineSim {
             0.0
         };
 
-        let out_l = (aa_l * norm_scale + starter_snd).tanh();
-        let out_r = (aa_r * norm_scale + starter_snd).tanh();
+        let out_l = (heard.ears[0] * volume + starter_snd).tanh();
+        let out_r = (heard.ears[1] * volume + starter_snd).tanh();
 
         // Update oscilloscope trace (decimated 2:1)
         self.scope_decim = (self.scope_decim + 1) & 1;
         if self.scope_decim == 0 {
             let sp = self.scope_ptr;
-            let disp_scale = level_gain / 32768.0;
-            self.scope_left[sp] = (v0 * disp_scale).clamp(-1.0, 1.0);
-            self.scope_right[sp] = (v1 * disp_scale).clamp(-1.0, 1.0);
+            self.scope_left[sp] = heard.banks[0].clamp(-1.0, 1.0);
+            self.scope_right[sp] = heard.banks[1].clamp(-1.0, 1.0);
             self.scope_audio[sp] = 0.5 * (out_l + out_r);
             self.scope_ptr = (sp + 1) % SCOPE_LEN;
         }
@@ -1599,7 +1256,7 @@ impl EngineSim {
             );
             net.set_end_flow(trumpet, End::Left, &mouth);
             self.airbox.add(mouth.m_out * dt, mouth.h);
-            self.mouth_flow[bank] += mouth.m_out;
+            self.bank_flow[bank].mouth_m3_s += mouth.m_out / mouth.rho;
             let (above, below) = end_to_end(
                 &net.end_state(trumpet, End::Right),
                 &net.end_state(port, End::Left),
@@ -1832,7 +1489,8 @@ impl EngineSim {
                 OPEN_PASSES,
             );
             net.set_end_flow(tail, End::Right, &exit);
-            self.tail_flow[bank] += exit.m_out;
+            self.bank_flow[bank].tail_m3_s += exit.m_out / exit.rho;
+            self.bank_flow[bank].tail_m_s += exit.m_out / (exit.rho * TAILPIPE_AREA_M2);
         }
         net.advance(dt);
 
@@ -2522,6 +2180,27 @@ mod tests {
         );
     }
 
+    /// Sharpest sample-to-sample jump in the steady full-throttle note. Exhaust pulses are near-shocks, so
+    /// this is large by nature: a click is something that stands out above it.
+    fn steady_note_step(rpm: f64) -> f32 {
+        let mut sim = EngineSim::new(48_000.0);
+        let mut ctrl = SharedControls::default();
+        sim.quick_start(&mut ctrl);
+        ctrl.bench_mode = BenchMode::DynoRpmHold;
+        ctrl.dyno_hold_rpm = rpm;
+        ctrl.throttle = 1.0;
+        sim.omega_rad_s = rpm * 2.0 * PI / 60.0;
+        let (mut prev, mut step) = (0.0_f32, 0.0_f32);
+        for i in 0..36_000 {
+            let (l, _) = sim.step_sample(&mut ctrl);
+            if i > 12_000 {
+                step = step.max((l - prev).abs());
+            }
+            prev = l;
+        }
+        step
+    }
+
     #[test]
     fn upshift_under_full_throttle_has_no_acoustic_click_spike() {
         let mut sim = EngineSim::new(48_000.0);
@@ -2556,10 +2235,12 @@ mod tests {
             prev_l = l;
             prev_r = r;
         }
+        let steady = steady_note_step(18_500.0);
         assert!(
-            max_delta < 0.35,
-            "Expected click-free upshift audio delta < 0.35, got {:.3}",
-            max_delta
+            max_delta < 1.3 * steady,
+            "Expected a click-free upshift: sharpest step {:.3}, steady note {:.3}",
+            max_delta,
+            steady
         );
     }
 
@@ -2977,10 +2658,12 @@ mod tests {
                 sample_idx += 1;
             }
         }
+        let steady = steady_note_step(18_500.0);
         assert!(
-            max_step_delta < 0.35,
-            "Expected smooth downshift blip & DFCO lift-off without DSP pop spike (max_step_delta={:.4})",
-            max_step_delta
+            max_step_delta < 1.3 * steady,
+            "Expected smooth downshift blip & DFCO lift-off without a pop: sharpest step {:.3}, steady note {:.3}",
+            max_step_delta,
+            steady
         );
 
         // DynoSweep should exit cleanly back to FreeRev at zero throttle
